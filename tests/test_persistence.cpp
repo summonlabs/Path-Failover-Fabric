@@ -5,8 +5,12 @@
 // trailing garbage, partial records and integrity failures.
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs.
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "framework.hpp"
@@ -548,6 +552,36 @@ PFF_TEST(persistence, state_reopens_after_snapshot_compaction_cycle) {
   PFF_CHECK(state.ok());
   PFF_CHECK_EQ(state.value().policy.generation.value(), std::uint64_t{5});
   PFF_CHECK_EQ(state.value().last_sequence, std::uint64_t{5});
+}
+
+PFF_TEST(persistence, a_snapshot_waits_for_a_reader_to_close) {
+  TempDir dir("snapshot-reader");
+  auto store = Store::open(writer_options(dir));
+  PFF_REQUIRE(store.ok());
+  PFF_CHECK(store.value()->append(RecordType::policy_set, policy_payload(1)).ok());
+  auto first = store.value()->load();
+  PFF_REQUIRE(first.ok());
+  PFF_CHECK(store.value()->write_snapshot(first.value()).ok());
+  PFF_CHECK(store.value()->append(RecordType::policy_set, policy_payload(2)).ok());
+  auto second = store.value()->load();
+  PFF_REQUIRE(second.ok());
+  bool reader_opened = false;
+  bool written = false;
+  {
+    // Another tool reading the store (an inspection, a scan) holds the snapshot
+    // open while it is replaced, and closes it shortly after.
+    std::ifstream reader(dir.path() / "fabric.snapshot", std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&store, &second, &written] {
+      written = store.value()->write_snapshot(second.value()).ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  PFF_CHECK(reader_opened);
+  // The replacement waits for the reader instead of failing the snapshot.
+  PFF_CHECK(written);
 }
 
 PFF_TEST_MAIN()
