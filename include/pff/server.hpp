@@ -43,7 +43,7 @@ class SocketHandle {
 };
 
 struct ServerOptions {
-  std::string bind_address = "127.0.0.1";
+  std::string bind_address = "127.0.0.1";  // a literal IPv4 loopback address
   std::uint16_t port = 0;  // 0 selects an ephemeral port
   std::size_t max_sessions = limits::max_sessions;
   std::uint64_t max_requests_per_session = limits::default_max_requests_per_session;
@@ -66,6 +66,12 @@ struct ServerStats {
 class Server {
  public:
   static Result<std::unique_ptr<Server>> start(const ServerOptions& options, Fabric& fabric);
+
+  // start() in two steps, for a caller that must own the port before it opens
+  // the state directory. Clients that connect in between wait until run() serves
+  // them, and run() serves only once a fabric is attached.
+  static Result<std::unique_ptr<Server>> bind(const ServerOptions& options);
+  void attach(Fabric& fabric) noexcept { fabric_ = &fabric; }
   ~Server();
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
@@ -92,6 +98,7 @@ class Server {
     BootId boot;
     std::uint64_t requests_handled = 0;
     std::uint64_t last_request_sequence = 0;
+    std::uint64_t last_frame_sequence = 0;
     FrameDecoder decoder;
   };
 
@@ -103,6 +110,10 @@ class Server {
   };
 
   void serve_session(const std::shared_ptr<Session>& session);
+  void serve_requests(const std::shared_ptr<Session>& session);
+  Status accept_sessions();
+  void refuse_frame(const std::shared_ptr<Session>& session, std::uint64_t sequence, Code code,
+                    Reason reason, const char* detail);
   DispatchResult dispatch(const std::shared_ptr<Session>& session, const Frame& frame);
   DispatchResult error_response(Code code, Reason reason, std::string detail);
   Status send_frame(const std::shared_ptr<Session>& session, MsgType type,
@@ -168,6 +179,7 @@ class Client {
 
   Result<Frame> transact(MsgType request, std::span<const std::byte> payload, MsgType expected);
   Result<Frame> round_trip(MsgType type, std::span<const std::byte> payload);
+  Status end_session(Status why);
   Status expect_ok(MsgType request, std::span<const std::byte> payload);
   std::vector<std::byte> next_request(std::span<const std::byte> body);
 

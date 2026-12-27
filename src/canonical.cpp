@@ -7,8 +7,6 @@
 namespace pff {
 namespace {
 
-constexpr std::size_t kMaxCanonicalString = 4096;
-
 // One helper per width: a single width parameter next to a value parameter of a
 // similar integer type is exactly the kind of interface where a swap compiles.
 void append_u16(std::vector<std::byte>& out, std::uint16_t value) {

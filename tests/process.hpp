@@ -49,6 +49,10 @@ class ChildProcess {
   static ChildProcess spawn(const std::string& executable,
                             const std::vector<std::string>& arguments);
 
+  // The same with a stdout that refuses every write; stderr is still captured.
+  static ChildProcess spawn_mute(const std::string& executable,
+                                 const std::vector<std::string>& arguments);
+
   [[nodiscard]] bool valid() const { return valid_; }
 
   // Blocking single line read. Returns what is available at end of file.
@@ -65,6 +69,8 @@ class ChildProcess {
   [[nodiscard]] bool exited() const { return exited_; }
 
  private:
+  static ChildProcess start(const std::string& executable,
+                            const std::vector<std::string>& arguments, bool mute);
   void close();
   void move_from(ChildProcess& other) noexcept;
 

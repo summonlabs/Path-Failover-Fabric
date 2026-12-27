@@ -13,6 +13,15 @@ namespace {
 
 constexpr std::size_t kRecvChunk = std::size_t{64} * 1024;
 
+// The failure an error answer states. An error that claims success is neither, so
+// it is reported as an invalid answer and never as an accepted request.
+Status stated_failure(const ErrorResponse& error) {
+  if (error.code == Code::ok) {
+    return Status(Code::invalid, Reason::enum_invalid, "error response states no error");
+  }
+  return Status(error.code, error.reason, error.detail);
+}
+
 }  // namespace
 
 Client::~Client() {
@@ -55,7 +64,7 @@ Result<std::unique_ptr<Client>> Client::connect(const ClientOptions& options) {
       auto error = decode_error_response(std::span<const std::byte>(response.value().payload.data(),
                                                                     response.value().payload.size()));
       if (error.ok()) {
-        return Status(error.value().code, error.value().reason, error.value().detail);
+        return stated_failure(error.value());
       }
       return Status(Code::refused, Reason::message_unsupported, "handshake refused");
     }
@@ -79,7 +88,22 @@ Result<std::unique_ptr<Client>> Client::connect(const ClientOptions& options) {
   }
 }
 
+// Ends the connection after an exchange that broke down. Its answer may still be
+// on the way or its request half sent, so nothing more may be asked over it: a
+// later request would be carried out while its answer could not be told apart.
+Status Client::end_session(Status why) {
+  if (!closed_) {
+    static_cast<void>(net::close_handle(socket_handle_));
+    socket_handle_ = -1;
+    closed_ = true;
+  }
+  return why;
+}
+
 Result<Frame> Client::round_trip(MsgType type, std::span<const std::byte> payload) {
+  if (closed_) {
+    return Status(Code::io_failure, Reason::io_failure, "the session has ended");
+  }
   const std::uint64_t sequence = sequence_ + 1;
   const std::vector<std::byte> frame = encode_frame(type, sequence, 0, payload);
   if (frame.empty()) {
@@ -88,7 +112,7 @@ Result<Frame> Client::round_trip(MsgType type, std::span<const std::byte> payloa
   const Status sent =
       net::send_all(socket_handle_, std::span<const std::byte>(frame.data(), frame.size()));
   if (!sent.ok()) {
-    return sent;
+    return end_session(sent);
   }
   sequence_ = sequence;
 
@@ -97,25 +121,26 @@ Result<Frame> Client::round_trip(MsgType type, std::span<const std::byte> payloa
     auto popped = decoder_.pop();
     if (popped.ok()) {
       if (popped.value().sequence != sequence) {
-        return Status(Code::conflict, Reason::sequence_regression,
-                      "response sequence does not match the request sequence");
+        return end_session(Status(Code::conflict, Reason::sequence_regression,
+                                  "response sequence does not match the request sequence"));
       }
       return popped;
     }
     if (decoder_.failed()) {
-      return decoder_.status();
+      return end_session(decoder_.status());
     }
     auto received = net::recv_some(socket_handle_, std::span<std::byte>(buffer.data(), buffer.size()));
     if (!received.ok()) {
-      return received.status();
+      return end_session(received.status());
     }
     if (received.value() == 0) {
-      return Status(Code::io_failure, Reason::io_failure, "coordinator closed the connection");
+      return end_session(
+          Status(Code::io_failure, Reason::io_failure, "coordinator closed the connection"));
     }
     const Status fed =
         decoder_.feed(std::span<const std::byte>(buffer.data(), received.value()));
     if (!fed.ok()) {
-      return fed;
+      return end_session(fed);
     }
   }
 }
@@ -131,7 +156,7 @@ Result<Frame> Client::transact(MsgType request, std::span<const std::byte> paylo
     if (!error.ok()) {
       return error.status();
     }
-    return Status(error.value().code, error.value().reason, error.value().detail);
+    return stated_failure(error.value());
   }
   if (response.value().type != expected) {
     return Status(Code::invalid, Reason::message_unsupported,

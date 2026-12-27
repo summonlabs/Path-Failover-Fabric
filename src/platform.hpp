@@ -37,6 +37,8 @@ void release_lock(void* handle) noexcept;
 [[nodiscard]] std::uint64_t random_u64() noexcept;
 
 [[nodiscard]] bool file_size(const std::filesystem::path& path, std::uint64_t& size) noexcept;
+// False only when there is no such file. One that cannot be examined counts as
+// present, so that the read which follows reports the reason.
 [[nodiscard]] bool file_exists(const std::filesystem::path& path) noexcept;
 [[nodiscard]] bool remove_file(const std::filesystem::path& path) noexcept;
 

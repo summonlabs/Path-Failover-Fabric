@@ -4,6 +4,13 @@
 
 #include <cstring>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
 namespace pfftest {
 namespace {
 
@@ -12,24 +19,56 @@ std::wstring widen(const std::string& text) {
   if (text.empty()) {
     return std::wstring();
   }
-  const int size = ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
-                                         static_cast<int>(text.size()), nullptr, 0);
+  // UTF-8, or the system code page that std::filesystem::path::string() uses.
+  UINT page = CP_UTF8;
+  DWORD flags = MB_ERR_INVALID_CHARS;
+  int size = ::MultiByteToWideChar(page, flags, text.c_str(), static_cast<int>(text.size()),
+                                   nullptr, 0);
+  if (size == 0) {
+    page = CP_ACP;
+    flags = 0;
+    size = ::MultiByteToWideChar(page, flags, text.c_str(), static_cast<int>(text.size()), nullptr,
+                                 0);
+  }
   std::wstring wide(static_cast<std::size_t>(size), L'\0');
-  ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), wide.data(), size);
+  ::MultiByteToWideChar(page, flags, text.c_str(), static_cast<int>(text.size()), wide.data(),
+                        size);
   return wide;
 }
 
+// Backslashes count only in front of a quotation mark, where each needs another.
 std::wstring quote(const std::string& argument) {
   std::wstring out = L"\"";
-  for (const char character : argument) {
-    if (character == '"') {
-      out += L"\\\"";
-    } else {
-      out += static_cast<wchar_t>(static_cast<unsigned char>(character));
+  std::size_t backslashes = 0;
+  for (const wchar_t character : widen(argument)) {
+    if (character == L'\\') {
+      ++backslashes;
+      continue;
     }
+    out.append(character == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
+    backslashes = 0;
+    out += character;
   }
+  out.append(2 * backslashes, L'\\');
   out += L"\"";
   return out;
+}
+
+// Every child belongs to this job. The system ends the children when the last
+// handle to the job closes, so a test process that fails or is killed leaves
+// no daemon behind.
+HANDLE children_job() {
+  static const HANDLE job = [] {
+    const HANDLE created = ::CreateJobObjectW(nullptr, nullptr);
+    if (created != nullptr) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      static_cast<void>(::SetInformationJobObject(created, JobObjectExtendedLimitInformation,
+                                                  &limits, sizeof(limits)));
+    }
+    return created;
+  }();
+  return job;
 }
 #endif
 
@@ -56,6 +95,16 @@ void ChildProcess::move_from(ChildProcess& other) noexcept {
 
 ChildProcess ChildProcess::spawn(const std::string& executable,
                                  const std::vector<std::string>& arguments) {
+  return start(executable, arguments, false);
+}
+
+ChildProcess ChildProcess::spawn_mute(const std::string& executable,
+                                      const std::vector<std::string>& arguments) {
+  return start(executable, arguments, true);
+}
+
+ChildProcess ChildProcess::start(const std::string& executable,
+                                 const std::vector<std::string>& arguments, bool mute) {
   ChildProcess child;
 #ifdef _WIN32
   SECURITY_ATTRIBUTES attributes = {};
@@ -81,15 +130,29 @@ ChildProcess ChildProcess::spawn(const std::string& executable,
   startup.hStdError = write_end;
   startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
 
+  HANDLE unwritable = INVALID_HANDLE_VALUE;
+  if (mute) {
+    unwritable = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &attributes, OPEN_EXISTING, 0, nullptr);
+    startup.hStdOutput = unwritable;
+  }
+
   PROCESS_INFORMATION information = {};
   const std::wstring application = widen(executable);
   const BOOL created = ::CreateProcessW(application.c_str(), command.data(), nullptr, nullptr,
-                                        TRUE, 0, nullptr, nullptr, &startup, &information);
+                                        TRUE, CREATE_SUSPENDED, nullptr, nullptr, &startup,
+                                        &information);
   ::CloseHandle(write_end);
+  if (unwritable != INVALID_HANDLE_VALUE) {
+    ::CloseHandle(unwritable);
+  }
   if (created == 0) {
     ::CloseHandle(read_end);
     return child;
   }
+  // In the job before its first instruction.
+  static_cast<void>(::AssignProcessToJobObject(children_job(), information.hProcess));
+  static_cast<void>(::ResumeThread(information.hThread));
   ::CloseHandle(information.hThread);
   child.process_ = information.hProcess;
   child.pipe_ = read_end;
@@ -99,6 +162,7 @@ ChildProcess ChildProcess::spawn(const std::string& executable,
   if (::pipe(fds) != 0) {
     return child;
   }
+  const pid_t parent = ::getpid();
   const pid_t pid = ::fork();
   if (pid < 0) {
     ::close(fds[0]);
@@ -106,8 +170,23 @@ ChildProcess ChildProcess::spawn(const std::string& executable,
     return child;
   }
   if (pid == 0) {
+#if defined(__linux__)
+    // The child ends with the test process, also when that is killed.
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (::getppid() != parent) {
+      ::_exit(127);
+    }
+#else
+    static_cast<void>(parent);
+#endif
     ::close(fds[0]);
-    ::dup2(fds[1], STDOUT_FILENO);
+    if (mute) {
+      const int unwritable = ::open("/dev/null", O_RDONLY);
+      ::dup2(unwritable, STDOUT_FILENO);
+      ::close(unwritable);
+    } else {
+      ::dup2(fds[1], STDOUT_FILENO);
+    }
     ::dup2(fds[1], STDERR_FILENO);
     ::close(fds[1]);
     std::vector<char*> argv;

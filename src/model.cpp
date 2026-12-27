@@ -7,6 +7,16 @@
 #include "pff/checked.hpp"
 
 namespace pff {
+namespace {
+
+// The decoder refuses an enumerator above the last one, so a value that is
+// accepted here has to be one that can be read back.
+template <typename Enum>
+bool known(Enum value, Enum last) noexcept {
+  return static_cast<std::uint8_t>(value) <= static_cast<std::uint8_t>(last);
+}
+
+}  // namespace
 
 const char* to_string(Provenance p) noexcept {
   switch (p) {
@@ -106,6 +116,11 @@ Status PathEvidence::validate() const {
   if (!in_range(cost_units, 0, limits::cost_scale)) {
     return Status(Code::invalid, Reason::domain_invalid, "cost_units out of range");
   }
+  if (!known(freshness, Freshness::unknown) || !known(eligibility, Eligibility::unknown) ||
+      !known(reachability, Reachability::unknown) || !known(capacity, CapacityClass::unknown) ||
+      !known(provenance, Provenance::unsupported)) {
+    return Status(Code::invalid, Reason::enum_invalid, "evidence holds an undefined state");
+  }
   return ok_status();
 }
 
@@ -116,6 +131,9 @@ Status EffectEvidence::validate() const {
   if (!effect_verified) {
     return Status(Code::invalid, Reason::effect_unverified,
                   "effect evidence must be verified by an external observer");
+  }
+  if (!known(provenance, Provenance::unsupported)) {
+    return Status(Code::invalid, Reason::enum_invalid, "effect provenance undefined");
   }
   return ok_status();
 }
@@ -208,6 +226,9 @@ Status AlternateSet::validate() const {
   }
   if (!generation.valid()) {
     return Status(Code::invalid, Reason::domain_invalid, "alternate set generation absent");
+  }
+  if (!known(completeness, SetCompleteness::unknown)) {
+    return Status(Code::invalid, Reason::enum_invalid, "alternate set completeness undefined");
   }
   if (candidates.size() > limits::max_candidates_per_set) {
     return Status(Code::invalid, Reason::candidates_too_many, "alternate set exceeds bound");

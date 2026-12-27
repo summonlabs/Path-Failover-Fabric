@@ -105,7 +105,9 @@ class Store {
   // Reads the snapshot, replays the journal and returns the recovered state.
   Result<DurableState> load();
 
-  // Appends one record and flushes it to stable storage before returning.
+  // Appends one record and flushes it to stable storage before returning. A
+  // record that load() would refuse is refused here, and a failed append leaves
+  // nothing behind. A store that was not loaded yet is loaded first.
   Status append(RecordType type, std::span<const std::byte> payload);
 
   // Transactionally replaces the snapshot and then resets the journal.
@@ -126,6 +128,8 @@ class Store {
   Status open_files();
   Status load_snapshot(DurableState& state);
   Status replay_journal(DurableState& state);
+  Status fail_append(const char* detail);
+  bool cut_failed_append();
 
   std::filesystem::path directory_;
   std::filesystem::path journal_path_;
@@ -135,6 +139,8 @@ class Store {
   void* lock_handle_ = nullptr;
   bool inspection_only_ = false;
   bool closed_ = false;
+  bool loaded_ = false;
+  bool tail_unclean_ = false;  // a failed append may have left bytes behind
   std::uint64_t last_sequence_ = 0;
   std::uint64_t journal_bytes_ = 0;
   RecoveryReport recovery_;

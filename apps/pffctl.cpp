@@ -1,8 +1,13 @@
 // pffctl - Path Failover Fabric command line client and offline inspector.
+//
+// Exit codes: 0 done, 2 wrong command line, 3 no connection or no state
+// directory, 4 the request failed, 5 the promotion was refused and nothing was
+// granted, 6 the answer could not be written.
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs.
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <exception>
 #include <string>
 #include <vector>
@@ -37,7 +42,7 @@ void print_decision(const PromotionDecision& decision) {
   }
 }
 
-int inspect_offline(const std::string& directory) {
+int inspect_offline(const std::filesystem::path& directory) {
   StoreOptions options;
   options.directory = directory;
   options.inspection_only = true;
@@ -54,6 +59,10 @@ int inspect_offline(const std::string& directory) {
   }
   const DurableState& loaded = state.value();
   const RecoveryReport& recovery = store.value()->recovery();
+  if (recovery.journal_absent && !recovery.snapshot_loaded) {
+    std::fprintf(stderr, "inspect: the directory holds no durable state\n");
+    return 3;
+  }
   std::printf("epoch=%llu boot=%s topology=%llu path_authority=%llu policy=%llu obligations=%llu\n",
               static_cast<unsigned long long>(loaded.authority.epoch.value()),
               id_hex(loaded.authority.boot).c_str(),
@@ -87,12 +96,44 @@ int inspect_offline(const std::string& directory) {
 
 }  // namespace
 
-int run_main(int argc, char** argv) {
+int run_command(int argc, char** argv) {
   using namespace pff::tools;
 
   const auto cmd = command(argc, argv);
+  Accepted accepted;
+  accepted.words = 1;
+  accepted.optional = {"--host", "--nonce"};
+  std::string problem;
   if (!cmd.has_value()) {
+    problem = "a command is required";
+  } else if (*cmd == "inspect") {
+    accepted.required = {"--dir"};
+    accepted.optional.emplace_back("--port");
+  } else if (*cmd == "status" || *cmd == "shutdown") {
+    accepted.required = {"--port"};
+  } else if (*cmd == "lineage") {
+    accepted.required = {"--port"};
+    accepted.optional.emplace_back("--limit");
+  } else if (*cmd == "evaluate" || *cmd == "promote") {
+    accepted.required = {"--port", "--incumbent", "--set"};
+  } else if (*cmd == "fence") {
+    accepted.required = {"--port", "--path"};
+  } else {
+    problem = "unknown command " + *cmd;
+  }
+  if (problem.empty()) {
+    problem = check_arguments(argc, argv, accepted);
+  }
+  const std::uint64_t port = arg_u64(argc, argv, "--port", 0, 1, UINT16_MAX, problem);
+  const std::uint64_t nonce = arg_u64(argc, argv, "--nonce", 0, 0, UINT64_MAX, problem);
+  const std::uint64_t limit = arg_u64(argc, argv, "--limit", 32, 0, UINT64_MAX, problem);
+  // Zero is the absent identity and never names a path or a set.
+  const std::uint64_t incumbent = arg_u64(argc, argv, "--incumbent", 0, 1, UINT64_MAX, problem);
+  const std::uint64_t set = arg_u64(argc, argv, "--set", 0, 1, UINT64_MAX, problem);
+  const std::uint64_t fenced = arg_u64(argc, argv, "--path", 0, 1, UINT64_MAX, problem);
+  if (!problem.empty()) {
     std::fprintf(stderr,
+                 "pffctl: %s\n"
                  "usage: pffctl [--host H] [--port N] <command> [args]\n"
                  "  status\n"
                  "  lineage [--limit N]\n"
@@ -100,24 +141,20 @@ int run_main(int argc, char** argv) {
                  "  promote  --incumbent I --set S\n"
                  "  fence    --path P\n"
                  "  shutdown\n"
-                 "  inspect  --dir D   (offline, read-only)\n");
+                 "  inspect  --dir D   (offline, read-only)\n",
+                 problem.c_str());
     return 2;
   }
 
   if (*cmd == "inspect") {
-    const auto directory = arg_value(argc, argv, "--dir");
-    if (!directory.has_value()) {
-      std::fprintf(stderr, "inspect requires --dir\n");
-      return 2;
-    }
-    return inspect_offline(*directory);
+    return inspect_offline(to_path(*arg_value(argc, argv, "--dir")));
   }
 
   ClientOptions options;
   options.host = arg_or(argc, argv, "--host", "127.0.0.1");
-  options.port = static_cast<std::uint16_t>(arg_u64(argc, argv, "--port", 0));
+  options.port = static_cast<std::uint16_t>(port);
   options.name = "pffctl";
-  options.nonce = arg_u64(argc, argv, "--nonce", 0);
+  options.nonce = nonce;
 
   auto client = Client::connect(options);
   if (!client.ok()) {
@@ -151,7 +188,7 @@ int run_main(int argc, char** argv) {
     return 0;
   }
   if (*cmd == "lineage") {
-    auto lineage = client.value()->lineage(static_cast<std::size_t>(arg_u64(argc, argv, "--limit", 32)));
+    auto lineage = client.value()->lineage(static_cast<std::size_t>(limit));
     if (!lineage.ok()) {
       std::fprintf(stderr, "lineage: %s\n", lineage.status().describe().c_str());
       return 4;
@@ -178,8 +215,8 @@ int run_main(int argc, char** argv) {
   }
 
   PromotionRequest request;
-  request.incumbent = PathId::from_value(arg_u64(argc, argv, "--incumbent", 0));
-  request.set = AlternateSetId::from_value(arg_u64(argc, argv, "--set", 0));
+  request.incumbent = PathId::from_value(incumbent);
+  request.set = AlternateSetId::from_value(set);
   request.condition = IncumbentCondition::failed;
   const AuthorityVector authority = client.value()->hello().authority;
   request.policy_generation = authority.policy;
@@ -207,10 +244,11 @@ int run_main(int argc, char** argv) {
     print_decision(response.value().decision);
     std::printf("grant=%s attempt=%llu\n", id_hex(response.value().grant).c_str(),
                 static_cast<unsigned long long>(response.value().attempt.value()));
-    return 0;
+    // A refusal is a full answer, but it is not a promotion.
+    return response.value().grant.valid() ? 0 : 5;
   }
   if (*cmd == "fence") {
-    const PathId path = PathId::from_value(arg_u64(argc, argv, "--path", 0));
+    const PathId path = PathId::from_value(fenced);
     const Status status = client.value()->fence_path(path, Reason::path_fenced);
     if (!status.ok()) {
       std::fprintf(stderr, "fence: %s\n", status.describe().c_str());
@@ -223,9 +261,19 @@ int run_main(int argc, char** argv) {
   std::fprintf(stderr, "pffctl: unknown command %s\n", cmd->c_str());
   return 2;
 }
+
+int run_main(int argc, char** argv) {
+  const int code = run_command(argc, argv);
+  if ((code == 0 || code == 5) && !pff::tools::output_written()) {
+    std::fprintf(stderr, "pffctl: cannot write to standard output\n");
+    return 6;
+  }
+  return code;
+}
 int main(int argc, char** argv) {
   try {
-    return run_main(argc, argv);
+    pff::tools::Arguments arguments(argc, argv);
+    return run_main(arguments.count(), arguments.values());
   } catch (const std::exception& error) {
     std::fprintf(stderr, "pffctl: fatal: %s\n", error.what());
     return 70;

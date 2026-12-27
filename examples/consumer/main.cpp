@@ -7,10 +7,34 @@
 // Copyright 2026 Summon Software Labs.
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
+#include <system_error>
 
 #include <pff/fabric.hpp>
 #include <pff/version.hpp>
+
+namespace {
+
+// A state directory of this run alone. Declared before the runtime, so that the
+// runtime has released its files when the directory is removed.
+struct ScratchDirectory {
+  std::filesystem::path path;
+
+  explicit ScratchDirectory(const std::string& label) {
+    std::random_device random;
+    path = std::filesystem::temp_directory_path() /
+           (label + "-" + std::to_string(random()) + "-" + std::to_string(random()));
+  }
+  ~ScratchDirectory() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+  ScratchDirectory(const ScratchDirectory&) = delete;
+  ScratchDirectory& operator=(const ScratchDirectory&) = delete;
+};
+
+}  // namespace
 
 int main() {
   using namespace pff;
@@ -19,13 +43,10 @@ int main() {
   std::printf("consumer: linked against Path Failover Fabric %s (%u)\n", version_string,
               static_cast<unsigned>(version_number));
 
-  const std::filesystem::path directory =
-      std::filesystem::temp_directory_path() / "pff-consumer-state";
-  std::error_code ec;
-  std::filesystem::remove_all(directory, ec);
+  const ScratchDirectory scratch("pff-consumer-state");
 
   FabricOptions options;
-  options.directory = directory;
+  options.directory = scratch.path;
   auto fabric_result = Fabric::open(options);
   if (!fabric_result.ok()) {
     std::printf("consumer: cannot open runtime: %s\n",
@@ -105,6 +126,5 @@ int main() {
                 id_hex(entry.selected).c_str());
   }
 
-  std::filesystem::remove_all(directory, ec);
   return 0;
 }

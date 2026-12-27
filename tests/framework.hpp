@@ -11,6 +11,7 @@
 #include <exception>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pfftest {
@@ -30,6 +31,20 @@ class Registry {
 
   void add(std::string suite, std::string name, std::function<void()> body) {
     cases_.push_back(TestCase{std::move(suite), std::move(name), std::move(body)});
+  }
+
+  // Runs exactly one case. A name that no case has is an error, not an empty success.
+  int run_case(const std::string& name) {
+    std::vector<TestCase> chosen;
+    for (const TestCase& test : cases_) {
+      if (test.name == name || test.suite + "." + test.name == name) chosen.push_back(test);
+    }
+    if (chosen.empty()) {
+      std::printf("no case is named %s\n", name.c_str());
+      return 2;
+    }
+    cases_ = std::move(chosen);
+    return run(std::string());
   }
 
   int run(const std::string& filter) {
@@ -130,5 +145,8 @@ struct Registrar {
 #define PFF_TEST_MAIN()                                                                \
   int main(int argc, char** argv) {                                                    \
     const std::string filter = argc > 1 ? std::string(argv[1]) : std::string();        \
+    if (filter == "--case" && argc == 3) {                                             \
+      return pfftest::Registry::instance().run_case(argv[2]);                          \
+    }                                                                                  \
     return pfftest::Registry::instance().run(filter);                                  \
   }

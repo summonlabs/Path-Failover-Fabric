@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 #include "net.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 
@@ -43,6 +44,31 @@ native_socket to_native(handle_t handle) noexcept { return static_cast<native_so
 handle_t from_native(native_socket socket) noexcept { return static_cast<handle_t>(socket); }
 #endif
 
+// True when a call was only interrupted by a signal and has to be repeated.
+bool interrupted() noexcept {
+#ifdef _WIN32
+  return false;
+#else
+  return errno == EINTR;
+#endif
+}
+
+// True when a connection was given up by its peer before it was accepted. That
+// says nothing about the listener.
+bool connection_gone() noexcept {
+#ifdef _WIN32
+  return ::WSAGetLastError() == WSAECONNRESET;
+#else
+  return errno == ECONNABORTED;
+#endif
+}
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;  // a peer that left is an error, not a signal
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 std::once_flag g_init_once;
 bool g_init_ok = false;
 
@@ -71,8 +97,19 @@ std::string last_error_text() {
 }
 
 Result<handle_t> listen_loopback(std::uint16_t port, std::uint16_t& bound_port) {
+  return listen_on("127.0.0.1", port, bound_port);
+}
+
+Result<handle_t> listen_on(const std::string& address_text, std::uint16_t port,
+                           std::uint16_t& bound_port) {
   if (!initialize()) {
     return Status(Code::unsupported, Reason::io_failure, "socket library unavailable");
+  }
+  in_addr interface_address = {};
+  if (::inet_pton(AF_INET, address_text.c_str(), &interface_address) != 1 ||
+      (ntohl(interface_address.s_addr) >> 24) != 127u) {
+    return Status(Code::invalid, Reason::domain_invalid,
+                  "bind address must be a literal IPv4 loopback address");
   }
   const native_socket listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (listener == kInvalid) {
@@ -86,7 +123,7 @@ Result<handle_t> listen_loopback(std::uint16_t port, std::uint16_t& bound_port) 
   sockaddr_in address = {};
   address.sin_family = AF_INET;
   address.sin_port = htons(port);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_addr = interface_address;
   if (::bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
     static_cast<void>(close_handle(from_native(listener)));
     return Status(Code::io_failure, Reason::io_failure, last_error_text());
@@ -110,7 +147,10 @@ Result<handle_t> listen_loopback(std::uint16_t port, std::uint16_t& bound_port) 
 }
 
 Result<handle_t> accept_one(handle_t listener) {
-  const native_socket accepted = ::accept(to_native(listener), nullptr, nullptr);
+  native_socket accepted = kInvalid;
+  do {
+    accepted = ::accept(to_native(listener), nullptr, nullptr);
+  } while (accepted == kInvalid && (interrupted() || connection_gone()));
   if (accepted == kInvalid) {
     return Status(Code::io_failure, Reason::io_failure, last_error_text());
   }
@@ -167,10 +207,26 @@ Status shutdown_handle(handle_t handle) noexcept {
   }
 #ifdef _WIN32
   static_cast<void>(::shutdown(to_native(handle), SD_BOTH));
+  // shutdown() ends later calls only. A send or a receive that is already
+  // waiting in another thread is released by cancelling it.
+  static_cast<void>(::CancelIoEx(reinterpret_cast<HANDLE>(to_native(handle)), nullptr));
 #else
   static_cast<void>(::shutdown(to_native(handle), SHUT_RDWR));
 #endif
   return ok_status();
+}
+
+Status finish_sending(handle_t handle) noexcept {
+  if (handle == invalid_handle) {
+    return ok_status();
+  }
+#ifdef _WIN32
+  const int result = ::shutdown(to_native(handle), SD_SEND);
+#else
+  const int result = ::shutdown(to_native(handle), SHUT_WR);
+#endif
+  return result == 0 ? ok_status()
+                     : Status(Code::io_failure, Reason::io_failure, "shutdown failed");
 }
 
 Status send_all(handle_t handle, std::span<const std::byte> data) {
@@ -180,11 +236,14 @@ Status send_all(handle_t handle, std::span<const std::byte> data) {
     const int request = static_cast<int>(chunk > 1u << 20 ? (1u << 20) : chunk);
 #ifdef _WIN32
     const int written = ::send(to_native(handle), reinterpret_cast<const char*>(data.data() + sent),
-                               request, 0);
+                               request, kSendFlags);
 #else
     const ssize_t written =
-        ::send(to_native(handle), data.data() + sent, static_cast<std::size_t>(request), 0);
+        ::send(to_native(handle), data.data() + sent, static_cast<std::size_t>(request), kSendFlags);
 #endif
+    if (written < 0 && interrupted()) {
+      continue;
+    }
     if (written <= 0) {
       return Status(Code::io_failure, Reason::io_failure, last_error_text());
     }
@@ -201,7 +260,10 @@ Result<std::size_t> recv_some(handle_t handle, std::span<std::byte> buffer) {
 #ifdef _WIN32
   const int got = ::recv(to_native(handle), reinterpret_cast<char*>(buffer.data()), request, 0);
 #else
-  const ssize_t got = ::recv(to_native(handle), buffer.data(), static_cast<std::size_t>(request), 0);
+  ssize_t got = 0;
+  do {
+    got = ::recv(to_native(handle), buffer.data(), static_cast<std::size_t>(request), 0);
+  } while (got < 0 && interrupted());
 #endif
   if (got < 0) {
     return Status(Code::io_failure, Reason::io_failure, last_error_text());

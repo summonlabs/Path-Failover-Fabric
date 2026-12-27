@@ -11,7 +11,9 @@
 // Copyright 2026 Summon Software Labs.
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
+#include <system_error>
 
 #include "pff/fabric.hpp"
 
@@ -56,16 +58,37 @@ AlternateCandidate make_candidate(PathId path, std::uint32_t rank, const Authori
   return candidate;
 }
 
+// A state directory of this run alone. Declared before the runtime, so that the
+// runtime has released its files when the directory is removed.
+struct ScratchDirectory {
+  std::filesystem::path path;
+
+  explicit ScratchDirectory(const std::string& label) {
+    std::random_device random;
+    path = std::filesystem::temp_directory_path() /
+           (label + "-" + std::to_string(random()) + "-" + std::to_string(random()));
+  }
+  ~ScratchDirectory() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+  ScratchDirectory(const ScratchDirectory&) = delete;
+  ScratchDirectory& operator=(const ScratchDirectory&) = delete;
+};
+
+// Says which step was refused; every step below is expected to be accepted.
+int refused(const char* step, const Status& status) {
+  std::printf("  %s was refused: %s\n", step, status.describe().c_str());
+  return 1;
+}
+
 }  // namespace
 
 int main() {
-  const std::filesystem::path directory =
-      std::filesystem::temp_directory_path() / "pff-quickstart-state";
-  std::error_code ec;
-  std::filesystem::remove_all(directory, ec);
+  const ScratchDirectory scratch("pff-quickstart-state");
 
   FabricOptions options;
-  options.directory = directory;
+  options.directory = scratch.path;
   options.provenance = Provenance::synthetic;
 
   auto fabric_result = Fabric::open(options);
@@ -124,7 +147,10 @@ int main() {
     return 1;
   }
   for (const AlternateCandidate& candidate : set.candidates) {
-    static_cast<void>(fabric.apply_evidence(candidate.evidence));
+    const Status observed = fabric.apply_evidence(candidate.evidence);
+    if (!observed.ok()) {
+      return refused("evidence", observed);
+    }
   }
 
   std::printf("\n1. recommendation only (authorises nothing):\n");
@@ -159,6 +185,9 @@ int main() {
   effect.observed_under = fabric.authority();
   const Status committed = fabric.record_effect(grant.attempt, effect);
   std::printf("  record_effect: %s\n", committed.describe().c_str());
+  if (!committed.ok()) {
+    return 1;
+  }
 
   std::printf("\n4. durable lineage:\n");
   for (const LineageEntry& entry : fabric.lineage(8)) {
@@ -178,18 +207,25 @@ int main() {
                                                   Eligibility::unknown));
   unknown_set.candidates.push_back(make_candidate(PathId::from_value(600), 1, current, 900000,
                                                   Eligibility::eligible));
-  static_cast<void>(fabric.apply_alternate_set(unknown_set));
+  Status status = fabric.apply_alternate_set(unknown_set);
+  if (!status.ok()) {
+    return refused("alternate set", status);
+  }
   auto unknown = fabric.evaluate(PathId::from_value(1), IncumbentCondition::failed,
                                  AlternateSetId::from_value(8));
-  if (unknown.ok()) {
-    print_decision(unknown.value());
+  if (!unknown.ok()) {
+    return refused("evaluation", unknown.status());
   }
+  print_decision(unknown.value());
 
   std::printf("\n6. the same set with an explicitly configured skip policy:\n");
   FailoverPolicy skip_policy = policy;
   skip_policy.generation = Generation::from_value(2);
   skip_policy.allow_unknown_skip = true;
-  static_cast<void>(fabric.apply_policy(skip_policy));
+  status = fabric.apply_policy(skip_policy);
+  if (!status.ok()) {
+    return refused("policy", status);
+  }
   // A policy change is authority bearing: the previous alternate set was
   // declared under the previous policy generation, so the upstream path
   // authority re-supplies it under the current generations.
@@ -199,24 +235,33 @@ int main() {
     candidate.authority = fabric.authority();
     candidate.evidence.observed_under = fabric.authority();
   }
-  static_cast<void>(fabric.apply_alternate_set(resupplied));
+  status = fabric.apply_alternate_set(resupplied);
+  if (!status.ok()) {
+    return refused("alternate set", status);
+  }
   for (const AlternateCandidate& candidate : resupplied.candidates) {
-    static_cast<void>(fabric.apply_evidence(candidate.evidence));
+    status = fabric.apply_evidence(candidate.evidence);
+    if (!status.ok()) {
+      return refused("evidence", status);
+    }
   }
   auto skipped = fabric.evaluate(PathId::from_value(1), IncumbentCondition::failed,
                                  AlternateSetId::from_value(8));
-  if (skipped.ok()) {
-    print_decision(skipped.value());
+  if (!skipped.ok()) {
+    return refused("evaluation", skipped.status());
   }
+  print_decision(skipped.value());
 
-  static_cast<void>(fabric.fence_path(PathId::from_value(600), Reason::path_fenced));
+  status = fabric.fence_path(PathId::from_value(600), Reason::path_fenced);
+  if (!status.ok()) {
+    return refused("fence", status);
+  }
   std::printf("\n7. after fencing the remaining eligible member:\n");
   auto fenced = fabric.evaluate(PathId::from_value(1), IncumbentCondition::failed,
                                 AlternateSetId::from_value(8));
-  if (fenced.ok()) {
-    print_decision(fenced.value());
+  if (!fenced.ok()) {
+    return refused("evaluation", fenced.status());
   }
-
-  std::filesystem::remove_all(directory, ec);
+  print_decision(fenced.value());
   return 0;
 }

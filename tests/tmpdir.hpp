@@ -13,7 +13,22 @@
 #include <system_error>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace pfftest {
+
+// Suites run side by side; the process id keeps their directories apart.
+inline unsigned long process_number() {
+#if defined(_WIN32)
+  return static_cast<unsigned long>(::_getpid());
+#else
+  return static_cast<unsigned long>(::getpid());
+#endif
+}
 
 class TempDir {
  public:
@@ -23,7 +38,7 @@ class TempDir {
     const auto stamp = static_cast<std::uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
     char buffer[96] = {};
-    std::snprintf(buffer, sizeof(buffer), "pff-test-%llu-%llu",
+    std::snprintf(buffer, sizeof(buffer), "pff-test-%lu-%llu-%llu", process_number(),
                   static_cast<unsigned long long>(stamp & 0xFFFFFFull),
                   static_cast<unsigned long long>(index));
     path_ = std::filesystem::temp_directory_path() / (std::string(buffer) + "-" + label);

@@ -16,6 +16,20 @@ namespace {
 
 constexpr std::size_t kRecvChunk = std::size_t{64} * 1024;
 
+// Refused connections that stay open for their client to read the refusal.
+constexpr std::size_t kRefusedSockets = 16;
+
+// The first frame of a session carries this sequence, and so does its answer.
+constexpr std::uint64_t kFirstFrameSequence = 1;
+
+// Never more than the decoder can hold: frames that follow each other without a
+// pause are valid, and a longer read would fail the session because of them.
+std::span<std::byte> receive_window(std::vector<std::byte>& buffer, const FrameDecoder& decoder) {
+  const std::size_t room =
+      limits::max_frame_bytes - std::min(decoder.buffered(), limits::max_frame_bytes);
+  return std::span<std::byte>(buffer.data(), std::min(buffer.size(), room));
+}
+
 }  // namespace
 
 SocketHandle::~SocketHandle() {
@@ -34,6 +48,9 @@ Server::~Server() {
   try {
     request_stop();
     wait_for_sessions();
+    // run() closes the listener. A service that never ran still holds it here,
+    // and clients would go on connecting to it without ever being served.
+    static_cast<void>(net::close_handle(listener_.exchange(-1)));
   } catch (...) {
     // Last resort if locking itself failed: close the listener directly. This
     // cannot allocate and releases any blocked accept.
@@ -44,6 +61,14 @@ Server::~Server() {
 }
 
 Result<std::unique_ptr<Server>> Server::start(const ServerOptions& options, Fabric& fabric) {
+  auto server = bind(options);
+  if (server.ok()) {
+    server.value()->attach(fabric);
+  }
+  return server;
+}
+
+Result<std::unique_ptr<Server>> Server::bind(const ServerOptions& options) {
   try {
     if (options.max_sessions == 0 || options.max_sessions > limits::max_sessions) {
       return Status(Code::invalid, Reason::domain_invalid, "max_sessions out of range");
@@ -53,9 +78,8 @@ Result<std::unique_ptr<Server>> Server::start(const ServerOptions& options, Fabr
     }
     auto server = std::unique_ptr<Server>(new Server());
     server->options_ = options;
-    server->fabric_ = &fabric;
     std::uint16_t bound = 0;
-    auto listener = net::listen_loopback(options.port, bound);
+    auto listener = net::listen_on(options.bind_address, options.port, bound);
     if (!listener.ok()) {
       return listener.status();
     }
@@ -75,7 +99,7 @@ void Server::request_stop() {
   // listener and closes it, so no thread ever closes a socket another thread is
   // blocked on.
   if (listener_.load() != -1) {
-    auto wakeup = net::connect_loopback("127.0.0.1", port_);
+    auto wakeup = net::connect_loopback(options_.bind_address, port_);
     if (wakeup.ok()) {
       static_cast<void>(net::close_handle(wakeup.value()));
     }
@@ -150,6 +174,17 @@ Status Server::send_frame(const std::shared_ptr<Session>& session, MsgType type,
   return status;
 }
 
+// Counted before it is sent, so that whoever has read the refusal finds it counted.
+void Server::refuse_frame(const std::shared_ptr<Session>& session, std::uint64_t sequence,
+                          Code code, Reason reason, const char* detail) {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++stats_.frames_rejected;
+  }
+  static_cast<void>(send_frame(session, MsgType::error_rsp, sequence,
+                               encode_error_response(ErrorResponse{code, reason, detail})));
+}
+
 Server::DispatchResult Server::error_response(Code code, Reason reason, std::string detail) {
   DispatchResult result;
   ErrorResponse error;
@@ -215,6 +250,9 @@ Server::DispatchResult Server::dispatch(const std::shared_ptr<Session>& session,
 
   switch (frame.type) {
     case MsgType::status_req: {
+      if (!reader.at_end()) {
+        return error_response(Code::invalid, Reason::invalid_payload, "status payload invalid");
+      }
       StatusResponse response;
       const FabricIdentity identity = fabric_->identity();
       const FabricStats stats = fabric_->stats();
@@ -285,7 +323,7 @@ Server::DispatchResult Server::dispatch(const std::shared_ptr<Session>& session,
       }
       const PromotionRequest& value = request.value();
       if (frame.type == MsgType::evaluate_req) {
-        auto decision = fabric_->evaluate(value.incumbent, value.condition, value.set);
+        auto decision = fabric_->evaluate(value);
         if (!decision.ok()) {
           return from_status(decision.status());
         }
@@ -301,7 +339,7 @@ Server::DispatchResult Server::dispatch(const std::shared_ptr<Session>& session,
         result.payload = std::move(payload);
         return result;
       }
-      auto authorization = fabric_->begin_promotion(value.incumbent, value.condition, value.set);
+      auto authorization = fabric_->begin_promotion(value);
       if (!authorization.ok()) {
         return from_status(authorization.status());
       }
@@ -394,8 +432,12 @@ Server::DispatchResult Server::dispatch(const std::shared_ptr<Session>& session,
         return error_response(Code::invalid, Reason::invalid_payload, "lineage payload invalid");
       }
       LineageResponse response;
-      response.entries = fabric_->lineage(limit.value());
-      response.truncated = response.entries.size() >= limit.value();
+      // One more than asked for shows whether older entries were left out.
+      response.entries = fabric_->lineage(static_cast<std::size_t>(limit.value()) + 1);
+      if (response.entries.size() > limit.value()) {
+        response.truncated = true;
+        response.entries.erase(response.entries.begin());
+      }
       std::vector<std::byte> payload = encode_lineage_response(response);
       if (payload.empty()) {
         return error_response(Code::invalid, Reason::invalid_payload, "cannot encode lineage");
@@ -405,6 +447,9 @@ Server::DispatchResult Server::dispatch(const std::shared_ptr<Session>& session,
       return result;
     }
     case MsgType::shutdown_req: {
+      if (!reader.at_end()) {
+        return error_response(Code::invalid, Reason::invalid_payload, "shutdown payload invalid");
+      }
       if (!options_.allow_shutdown) {
         return error_response(Code::refused, Reason::message_unsupported,
                               "shutdown is disabled for this service");
@@ -421,6 +466,25 @@ Server::DispatchResult Server::dispatch(const std::shared_ptr<Session>& session,
 }
 
 void Server::serve_session(const std::shared_ptr<Session>& session) {
+  // An exception that left this detached thread would end the whole process. It
+  // ends this session only.
+  try {
+    serve_requests(session);
+  } catch (...) {
+    static_cast<void>(net::shutdown_handle(session->socket->native_handle()));
+  }
+
+  // The last reference to the socket is released when this thread returns, which
+  // closes it exactly once. No other thread ever closes a session socket.
+  forget_session(session);
+  // Notified under the lock: a waiter that saw the last thread leave may destroy
+  // this object at once.
+  std::lock_guard<std::mutex> lock(mu_);
+  active_threads_.fetch_sub(1);
+  wait_cv_.notify_all();
+}
+
+void Server::serve_requests(const std::shared_ptr<Session>& session) {
   // A local shared reference keeps the socket alive for the whole session, so
   // the shutdown path may call shutdown() at any moment without invalidating it.
   const std::shared_ptr<SocketHandle> socket = session->socket;
@@ -430,8 +494,8 @@ void Server::serve_session(const std::shared_ptr<Session>& session) {
 
   // ---- handshake: establish the session authority boundary ------------------
   while (keep_going && !handshake_done && !stop_.load()) {
-    auto received = net::recv_some(socket->native_handle(),
-                                   std::span<std::byte>(buffer.data(), buffer.size()));
+    auto received =
+        net::recv_some(socket->native_handle(), receive_window(buffer, session->decoder));
     if (!received.ok() || received.value() == 0) {
       keep_going = false;
       break;
@@ -447,30 +511,24 @@ void Server::serve_session(const std::shared_ptr<Session>& session) {
       if (!frame.ok()) {
         break;
       }
+      session->last_frame_sequence = frame.value().sequence;
       if (frame.value().type != MsgType::hello) {
-        static_cast<void>(send_frame(
-            session, MsgType::error_rsp, frame.value().sequence,
-            encode_error_response(ErrorResponse{Code::refused, Reason::message_unsupported,
-                                                "handshake required"})));
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          ++stats_.frames_rejected;
-        }
+        refuse_frame(session, frame.value().sequence, Code::refused, Reason::message_unsupported,
+                     "handshake required");
         keep_going = false;
         break;
       }
       auto hello = decode_hello_request(std::span<const std::byte>(frame.value().payload.data(),
                                                                    frame.value().payload.size()));
       if (!hello.ok()) {
+        refuse_frame(session, frame.value().sequence, Code::invalid, Reason::invalid_payload,
+                     "handshake payload invalid");
         keep_going = false;
         break;
       }
       if (hello.value().protocol != protocol_version) {
-        static_cast<void>(send_frame(
-            session, MsgType::error_rsp, frame.value().sequence,
-            encode_error_response(ErrorResponse{Code::version_unsupported,
-                                                Reason::protocol_version_mismatch,
-                                                "protocol version mismatch"})));
+        refuse_frame(session, frame.value().sequence, Code::version_unsupported,
+                     Reason::protocol_version_mismatch, "protocol version mismatch");
         keep_going = false;
         break;
       }
@@ -509,34 +567,26 @@ void Server::serve_session(const std::shared_ptr<Session>& session) {
 
   // ---- request loop ---------------------------------------------------------
   while (keep_going && handshake_done && !stop_.load()) {
-    auto received = net::recv_some(socket->native_handle(),
-                                   std::span<std::byte>(buffer.data(), buffer.size()));
-    if (!received.ok() || received.value() == 0) {
-      break;
-    }
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stats_.bytes_received += received.value();
-    }
-    const Status fed =
-        session->decoder.feed(std::span<const std::byte>(buffer.data(), received.value()));
-    if (!fed.ok()) {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++stats_.frames_rejected;
-    }
+    // Frames that are here already come first. A client may send its requests
+    // right behind the handshake and wait for the answers.
     while (keep_going && !session->decoder.failed()) {
       auto frame = session->decoder.pop();
       if (!frame.ok()) {
         break;
       }
       if (!is_request_type(frame.value().type)) {
-        static_cast<void>(send_frame(
-            session, MsgType::error_rsp, frame.value().sequence,
-            encode_error_response(ErrorResponse{Code::refused, Reason::message_unsupported,
-                                                "response type is not a request"})));
+        refuse_frame(session, frame.value().sequence, Code::refused, Reason::message_unsupported,
+                     "response type is not a request");
         keep_going = false;
         break;
       }
+      if (frame.value().sequence <= session->last_frame_sequence) {
+        refuse_frame(session, frame.value().sequence, Code::conflict, Reason::sequence_regression,
+                     "frame sequence replayed or regressed");
+        keep_going = false;
+        break;
+      }
+      session->last_frame_sequence = frame.value().sequence;
       DispatchResult dispatched = dispatch(session, frame.value());
       ++session->requests_handled;
       {
@@ -558,19 +608,52 @@ void Server::serve_session(const std::shared_ptr<Session>& session) {
         keep_going = false;
       }
     }
-  }
+    if (session->decoder.failed()) {
+      // The stream can never be trusted again, so the session ends with it.
+      std::lock_guard<std::mutex> lock(mu_);
+      ++stats_.frames_rejected;
+      keep_going = false;
+    }
+    if (!keep_going || stop_.load()) {
+      break;
+    }
 
-  // The last reference to the socket is released here, which closes it exactly
-  // once. No other thread ever closes a session socket.
-  forget_session(session);
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    active_threads_.fetch_sub(1);
+    auto received =
+        net::recv_some(socket->native_handle(), receive_window(buffer, session->decoder));
+    if (!received.ok() || received.value() == 0) {
+      break;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stats_.bytes_received += received.value();
+    }
+    static_cast<void>(
+        session->decoder.feed(std::span<const std::byte>(buffer.data(), received.value())));
   }
-  wait_cv_.notify_all();
 }
 
 Status Server::run() {
+  if (fabric_ == nullptr) {
+    return Status(Code::invalid, Reason::state_inconsistent, "no fabric is attached");
+  }
+  Status outcome;
+  try {
+    outcome = accept_sessions();
+  } catch (const std::bad_alloc&) {
+    outcome = Status(Code::exhausted, Reason::allocation_denied, "out of memory");
+  }
+  // Every way out ends the service: nobody can connect to a listener that is not
+  // served any more, and no session outlives this call.
+  stop_.store(true);
+  static_cast<void>(net::close_handle(listener_.exchange(-1)));
+  release_blocked_io();
+  wait_for_sessions();
+  return outcome;
+}
+
+Status Server::accept_sessions() {
+  std::array<std::shared_ptr<SocketHandle>, kRefusedSockets> refused;
+  std::size_t refused_count = 0;
   while (!stop_.load()) {
     const std::intptr_t listener = listener_.load();
     if (listener == -1) {
@@ -590,14 +673,30 @@ Status Server::run() {
 
     auto session = std::make_shared<Session>(limits::max_frame_payload);
     session->socket = make_socket(accepted.value());
+    bool admitted = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (sessions_.size() >= options_.max_sessions) {
+      if (sessions_.size() < options_.max_sessions) {
+        sessions_.push_back(session);
+        ++stats_.connections_accepted;
+        admitted = true;
+      } else {
         ++stats_.connections_rejected;
-        continue;  // the session goes out of scope and closes the socket
       }
-      ++stats_.connections_accepted;
-      sessions_.push_back(session);
+    }
+    if (!admitted) {
+      // The refusal is the first thing this connection carries, so sending it
+      // cannot block. Closing at once would reset a connection whose handshake
+      // is still unread and take the refusal with it, so the socket stays open
+      // until others were refused after it.
+      static_cast<void>(send_frame(
+          session, MsgType::error_rsp, kFirstFrameSequence,
+          encode_error_response(ErrorResponse{Code::exhausted, Reason::session_limit,
+                                              "every session is in use"})));
+      static_cast<void>(net::finish_sending(session->socket->native_handle()));
+      refused[refused_count % refused.size()] = session->socket;
+      ++refused_count;
+      continue;
     }
 
     {
@@ -606,21 +705,14 @@ Status Server::run() {
     }
     try {
       std::thread([this, session]() { serve_session(session); }).detach();
-    } catch (const std::system_error&) {
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        active_threads_.fetch_sub(1);
-      }
+    } catch (const std::exception&) {
       forget_session(session);
+      std::lock_guard<std::mutex> lock(mu_);
+      active_threads_.fetch_sub(1);
       wait_cv_.notify_all();
       return Status(Code::exhausted, Reason::allocation_denied, "cannot start session thread");
     }
   }
-  const std::intptr_t listener = listener_.exchange(-1);
-  if (listener != -1) {
-    static_cast<void>(net::close_handle(listener));
-  }
-  wait_for_sessions();
   return ok_status();
 }
 

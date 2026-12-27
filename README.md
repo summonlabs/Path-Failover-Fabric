@@ -271,6 +271,9 @@ Nine CTest suites, all deterministic, none using a timeout:
 | `pff_test_multiprocess` | real daemon and worker processes over loopback sockets, hard kills at durable boundaries, restart fencing, directory lock across processes, session authority borrowing and replay rejection |
 | `pff_test_scale` | deterministic work counters at 64/256/1024/4096 candidates proving sub-quadratic selection, promotion throughput, bounded retained state |
 
+The suites `pff_contract_*` hold one case for each promise that was once broken, one suite
+for each subject (codec, platform, server, client, fabric, selector, model, store, tools).
+
 Evidence classification and the full result matrix are in
 `docs/EVIDENCE.md`.
 

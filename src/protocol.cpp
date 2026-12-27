@@ -272,11 +272,16 @@ Status FrameDecoder::feed(std::span<const std::byte> data) {
   if (data.empty()) {
     return ok_status();
   }
-  if (data.size() > limits::max_frame_bytes - std::min(available(), limits::max_frame_bytes)) {
+  if (available() >= limits::max_frame_bytes || data.size() > limits::max_frame_bytes) {
     return fail(Code::exhausted, Reason::frame_oversize, "frame buffer bound exceeded");
   }
   compact();
   buffer_.insert(buffer_.end(), data.begin(), data.end());
+  // The end of one frame and the start of the next arrive together. Only bytes
+  // that complete no frame may not pass the bound.
+  if (available() > limits::max_frame_bytes && !has_frame()) {
+    return fail(Code::exhausted, Reason::frame_oversize, "frame buffer bound exceeded");
+  }
   return ok_status();
 }
 

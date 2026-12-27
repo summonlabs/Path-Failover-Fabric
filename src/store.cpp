@@ -3,6 +3,7 @@
 #include "pff/store.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <system_error>
 #include <utility>
@@ -271,6 +272,7 @@ Status apply_record(DurableState& state, RecordType type, std::span<const std::b
         return Status(Code::table_full, Reason::table_full, "fence table full");
       }
       state.fences.push_back(value.value());
+      state.fence_sequence = std::max(state.fence_sequence, value.value().id.value());
       return ok_status();
     }
     case RecordType::attempt_begin:
@@ -290,6 +292,7 @@ Status apply_record(DurableState& state, RecordType type, std::span<const std::b
                                          });
       if (existing != state.attempts.end()) {
         *existing = record;
+        state.attempt_sequence = std::max(state.attempt_sequence, record.id.value());
         return ok_status();
       }
       if (state.attempts.size() >= limits::max_attempts) {
@@ -304,6 +307,8 @@ Status apply_record(DurableState& state, RecordType type, std::span<const std::b
         ++state.attempts_dropped;
       }
       state.attempts.push_back(record);
+      // An identity that was used once is never issued again after a restart.
+      state.attempt_sequence = std::max(state.attempt_sequence, record.id.value());
       return ok_status();
     }
     case RecordType::lineage_entry: {
@@ -320,6 +325,7 @@ Status apply_record(DurableState& state, RecordType type, std::span<const std::b
         state.lineage_truncated = true;
       }
       state.lineage.push_back(value.value());
+      state.decision_sequence = std::max(state.decision_sequence, value.value().decision.value());
       return ok_status();
     }
     case RecordType::epoch_advance: {
@@ -352,16 +358,21 @@ Status apply_record(DurableState& state, RecordType type, std::span<const std::b
       return ok_status();
     }
     case RecordType::counters: {
-      state.attempt_sequence = std::max(state.attempt_sequence, reader.u64());
-      state.fence_sequence = std::max(state.fence_sequence, reader.u64());
-      state.decision_sequence = std::max(state.decision_sequence, reader.u64());
-      state.fence_overflow = reader.u64();
-      state.attempts_dropped = reader.u64();
+      const std::uint64_t attempt_sequence = reader.u64();
+      const std::uint64_t fence_sequence = reader.u64();
+      const std::uint64_t decision_sequence = reader.u64();
+      const std::uint64_t fence_overflow = reader.u64();
+      const std::uint64_t attempts_dropped = reader.u64();
       const bool truncated = reader.boolean();
       Status end = end_of(reader);
       if (!end.ok()) {
         return end;
       }
+      state.attempt_sequence = std::max(state.attempt_sequence, attempt_sequence);
+      state.fence_sequence = std::max(state.fence_sequence, fence_sequence);
+      state.decision_sequence = std::max(state.decision_sequence, decision_sequence);
+      state.fence_overflow = fence_overflow;
+      state.attempts_dropped = attempts_dropped;
       state.lineage_truncated = state.lineage_truncated || truncated;
       return ok_status();
     }
@@ -546,16 +557,19 @@ Result<std::unique_ptr<Store>> Store::open(const StoreOptions& options) {
   auto store = std::unique_ptr<Store>(new Store());
   store->directory_ = options.directory;
   store->inspection_only_ = options.inspection_only;
+  store->recovery_.inspection_only = options.inspection_only;
   store->journal_path_ = store->directory_ / "fabric.journal";
   store->snapshot_path_ = store->directory_ / "fabric.snapshot";
   store->lock_path_ = store->directory_ / "fabric.lock";
 
-  if (options.create_directory) {
+  if (options.create_directory && !options.inspection_only) {
     std::error_code ec;
     std::filesystem::create_directories(store->directory_, ec);
     if (!platform::file_exists(store->directory_)) {
       return Status(Code::io_failure, Reason::io_failure, "cannot create state directory");
     }
+  } else if (!platform::file_exists(store->directory_)) {
+    return Status(Code::not_found, Reason::io_failure, "state directory does not exist");
   }
   Status status = store->open_files();
   if (!status.ok()) {
@@ -572,8 +586,14 @@ Status Store::open_files() {
                     "another runtime already owns this state directory");
     }
   }
-  journal_ = platform::open_file(journal_path_, "r+b");
+  errno = 0;
+  journal_ = platform::open_file(journal_path_, inspection_only_ ? "rb" : "r+b");
   if (journal_ == nullptr) {
+    // Only a journal that is really missing may be created: one that is held or
+    // protected would be emptied, or its records silently left out.
+    if (errno != ENOENT) {
+      return Status(Code::io_failure, Reason::io_failure, "cannot open journal");
+    }
     recovery_.journal_absent = true;
     if (inspection_only_) {
       return ok_status();
@@ -581,6 +601,9 @@ Status Store::open_files() {
     journal_ = platform::open_file(journal_path_, "w+b");
     if (journal_ == nullptr) {
       return Status(Code::io_failure, Reason::io_failure, "cannot create journal");
+    }
+    if (!platform::sync_directory(directory_)) {
+      return Status(Code::io_failure, Reason::io_failure, "cannot sync state directory");
     }
   }
   return ok_status();
@@ -590,6 +613,12 @@ Result<DurableState> Store::load() {
   if (closed_) {
     return Status(Code::invalid, Reason::state_inconsistent, "store already closed");
   }
+  loaded_ = false;
+  if (tail_unclean_ && !cut_failed_append()) {
+    return Status(Code::io_failure, Reason::io_failure, "cannot remove failed journal record");
+  }
+  recovery_.records_replayed = 0;
+  recovery_.records_skipped = 0;
   DurableState state;
   Status snapshot = load_snapshot(state);
   if (!snapshot.ok()) {
@@ -599,25 +628,30 @@ Result<DurableState> Store::load() {
   if (!replay.ok()) {
     return replay;
   }
+  loaded_ = true;
   return state;
 }
 
 Status Store::load_snapshot(DurableState& state) {
-  if (!platform::file_exists(snapshot_path_)) {
+  errno = 0;
+  std::FILE* file = platform::open_file(snapshot_path_, "rb");
+  if (file == nullptr) {
+    // A snapshot that exists but cannot be opened is not a missing snapshot.
+    if (errno != ENOENT) {
+      return Status(Code::io_failure, Reason::io_failure, "cannot open snapshot");
+    }
     recovery_.snapshot_loaded = false;
     last_sequence_ = 0;
     return ok_status();
   }
   std::uint64_t size = 0;
   if (!platform::file_size(snapshot_path_, size)) {
+    std::fclose(file);
     return Status(Code::io_failure, Reason::io_failure, "cannot stat snapshot");
   }
   if (size > limits::max_snapshot_bytes + 64) {
+    std::fclose(file);
     return Status(Code::corrupt, Reason::length_invalid, "snapshot file exceeds bound");
-  }
-  std::FILE* file = platform::open_file(snapshot_path_, "rb");
-  if (file == nullptr) {
-    return Status(Code::io_failure, Reason::io_failure, "cannot open snapshot");
   }
   std::vector<std::byte> bytes(static_cast<std::size_t>(size));
   const std::size_t read = bytes.empty() ? 0 : std::fread(bytes.data(), 1, bytes.size(), file);
@@ -644,8 +678,7 @@ Status Store::replay_journal(DurableState& state) {
   }
   std::uint64_t size = 0;
   if (!platform::file_size(journal_path_, size)) {
-    recovery_.journal_absent = true;
-    return ok_status();
+    return Status(Code::io_failure, Reason::io_failure, "cannot stat journal");
   }
   recovery_.journal_bytes = size;
   if (size == 0) {
@@ -742,6 +775,28 @@ Status Store::replay_journal(DurableState& state) {
   return ok_status();
 }
 
+// Takes back what a failed append left in the stream or in the file. Without it
+// the next record would follow the remains, or repeat their sequence, and be
+// lost to the recovery.
+bool Store::cut_failed_append() {
+  if (journal_ != nullptr) {
+    std::fclose(journal_);
+  }
+  journal_ = platform::open_file(journal_path_, "r+b");
+  if (journal_ == nullptr || !platform::truncate_stream(journal_, journal_bytes_) ||
+      !platform::sync_stream(journal_)) {
+    return false;
+  }
+  tail_unclean_ = false;
+  return true;
+}
+
+Status Store::fail_append(const char* detail) {
+  tail_unclean_ = true;
+  static_cast<void>(cut_failed_append());
+  return Status(Code::io_failure, Reason::io_failure, detail);
+}
+
 Status Store::append(RecordType type, std::span<const std::byte> payload) {
   if (closed_) {
     return Status(Code::invalid, Reason::state_inconsistent, "store already closed");
@@ -751,6 +806,22 @@ Status Store::append(RecordType type, std::span<const std::byte> payload) {
   }
   if (payload.size() > limits::max_record_payload) {
     return Status(Code::invalid, Reason::length_invalid, "record payload exceeds bound");
+  }
+  if (!loaded_) {
+    // The next sequence and the end of the journal are known only after a load.
+    auto prior = load();
+    if (!prior.ok()) {
+      return prior.status();
+    }
+  }
+  if (tail_unclean_ && !cut_failed_append()) {
+    return Status(Code::io_failure, Reason::io_failure, "cannot remove failed journal record");
+  }
+  // One record the recovery refuses would make the whole journal unreadable.
+  DurableState scratch;
+  Status readable = apply_record(scratch, type, payload);
+  if (!readable.ok()) {
+    return readable;
   }
   const std::uint64_t header_and_trailer = journal_header_bytes + journal_trailer_bytes;
   if (journal_bytes_ + payload.size() + header_and_trailer > limits::max_journal_bytes) {
@@ -768,11 +839,11 @@ Status Store::append(RecordType type, std::span<const std::byte> payload) {
     return Status(Code::io_failure, Reason::io_failure, "cannot seek journal end");
   }
   if (std::fwrite(record.data(), 1, record.size(), journal_) != record.size()) {
-    return Status(Code::io_failure, Reason::io_failure, "cannot write journal record");
+    return fail_append("cannot write journal record");
   }
   // Append, flush, then push to stable storage before reporting success.
   if (!platform::sync_stream(journal_)) {
-    return Status(Code::io_failure, Reason::io_failure, "cannot flush journal record");
+    return fail_append("cannot flush journal record");
   }
   journal_bytes_ += record.size();
   last_sequence_ = sequence;
@@ -786,6 +857,15 @@ Status Store::write_snapshot(const DurableState& state) {
   if (inspection_only_) {
     return Status(Code::refused, Reason::read_only, "store opened for inspection only");
   }
+  if (!loaded_) {
+    auto prior = load();
+    if (!prior.ok()) {
+      return prior.status();
+    }
+  }
+  if (tail_unclean_ && !cut_failed_append()) {
+    return Status(Code::io_failure, Reason::io_failure, "cannot remove failed journal record");
+  }
   if (state.last_sequence != last_sequence_) {
     return Status(Code::invalid, Reason::state_inconsistent,
                   "snapshot would discard journal records");
@@ -793,6 +873,11 @@ Status Store::write_snapshot(const DurableState& state) {
   const std::vector<std::byte> bytes = encode_snapshot(state);
   if (bytes.empty()) {
     return Status(Code::exhausted, Reason::allocation_denied, "snapshot encoding failed");
+  }
+  // The journal is given up for this snapshot, so it must be readable again.
+  auto readable = decode_snapshot(std::span<const std::byte>(bytes.data(), bytes.size()));
+  if (!readable.ok()) {
+    return readable.status();
   }
   const std::filesystem::path staging = directory_ / "fabric.snapshot.tmp";
   std::FILE* file = platform::open_file(staging, "wb");
@@ -810,18 +895,18 @@ Status Store::write_snapshot(const DurableState& state) {
     static_cast<void>(platform::remove_file(staging));
     return Status(Code::io_failure, Reason::io_failure, "cannot replace snapshot");
   }
-  static_cast<void>(platform::sync_directory(directory_));
-
-  if (journal_ != nullptr) {
-    std::fclose(journal_);
-    journal_ = platform::open_file(journal_path_, "w+b");
-    if (journal_ == nullptr) {
-      return Status(Code::io_failure, Reason::io_failure, "cannot reset journal");
-    }
-  }
-  journal_bytes_ = 0;
   recovery_.snapshot_loaded = true;
   recovery_.snapshot_sequence = state.last_sequence;
+  if (!platform::sync_directory(directory_)) {
+    return Status(Code::io_failure, Reason::io_failure, "cannot sync state directory");
+  }
+
+  // The journal is emptied through the open stream: closing it first could end
+  // without a journal. Records that stay behind are covered by the snapshot.
+  if (!platform::truncate_stream(journal_, 0)) {
+    return Status(Code::io_failure, Reason::io_failure, "cannot reset journal");
+  }
+  journal_bytes_ = 0;
   return ok_status();
 }
 
@@ -841,6 +926,9 @@ Status Store::close() {
     return ok_status();
   }
   closed_ = true;
+  if (tail_unclean_) {
+    static_cast<void>(cut_failed_append());
+  }
   if (journal_ != nullptr) {
     static_cast<void>(std::fflush(journal_));
     std::fclose(journal_);

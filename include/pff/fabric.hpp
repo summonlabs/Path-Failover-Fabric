@@ -89,6 +89,12 @@ class Fabric {
   // Positive authority: claims transition ownership and issues a grant.
   Result<PromotionAuthorization> begin_promotion(PathId incumbent, IncumbentCondition condition,
                                                  AlternateSetId set);
+
+  // The same two questions together with the generations, epoch and boot the
+  // caller believes are current. A stated one that is not current is refused as a
+  // decision without an attempt; an absent one is not compared.
+  Result<PromotionDecision> evaluate(const PromotionRequest& request);
+  Result<PromotionAuthorization> begin_promotion(const PromotionRequest& request);
   // Verified effect. The only path to a committed promotion.
   Status record_effect(AttemptId attempt, const EffectEvidence& effect);
   Status abandon_attempt(AttemptId attempt, Reason reason);
@@ -114,14 +120,24 @@ class Fabric {
 
   Status append_locked(RecordType type, std::span<const std::byte> payload);
   Status compact_if_needed_locked();
+  Status write_snapshot_locked();
   Status persist_attempt_locked(const AttemptRecord& record, bool is_begin);
   Status persist_lineage_locked(const LineageEntry& entry);
+  Status save_owed_lineage_locked();
+  Status complete_lineage_locked();
   Status persist_fence_locked(const FenceRecord& fence);
   Status retain_attempt_locked(const AttemptRecord& record);
   Status fence_attempts_locked(Reason reason, AttemptState state,
                                const AuthorityVector& at);
   Status record_fence_locked(AttemptId attempt, PathId path, Reason reason);
+  Status fence_attempt_locked(AttemptId attempt, Reason reason);
   Status validate_target_locked(const PathEvidence& evidence, Reason& reason) const;
+  Status check_target_locked(const PathEvidence& evidence, Reason& reason) const;
+  bool is_current_locked(const PathEvidence& evidence) const;
+  bool request_is_current_locked(const PromotionRequest& request,
+                                 PromotionDecision& refusal) const;
+  std::size_t attempt_bound_locked() const;
+  void release_transition_locked(AttemptId attempt);
   Result<PromotionDecision> select_locked(PathId incumbent, IncumbentCondition condition,
                                           AlternateSetId set, DecisionId decision_id,
                                           AttemptId attempt, AuthorityKind kind);
@@ -143,9 +159,16 @@ class Fabric {
   std::map<PathId, Reason> path_fences_;
 
   AttemptId active_attempt_;
+  // The decision that granted the active attempt; its lineage entry names it.
+  DecisionId active_decision_;
+  // Entries whose attempt record is saved while they themselves are not yet.
+  std::vector<LineageEntry> owed_lineage_;
+  // What opening the directory found. Never changed afterwards, so that
+  // recovery() can hand out a reference without the lock.
+  RecoveryReport recovery_;
   std::map<AttemptId, Grant> grants_;
   FabricStats stats_;
-  std::uint64_t evidence_sequence_ = 0;
+  [[maybe_unused]] std::uint64_t evidence_sequence_ = 0;
 };
 
 }  // namespace pff

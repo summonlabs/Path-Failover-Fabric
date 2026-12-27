@@ -3,6 +3,7 @@
 #include "pff/fabric.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <new>
 #include <utility>
 
@@ -27,15 +28,21 @@ Reason authority_reason(AuthorityClass cls) noexcept {
   return Reason::authority_unknown;
 }
 
-PromotionOutcome refusal_outcome_for(const AuthorityComparison& comparison) noexcept {
-  switch (comparison.overall) {
-    case AuthorityClass::current:
-      return PromotionOutcome::unsupported;
-    case AuthorityClass::conflict:
-      return PromotionOutcome::refused_conflict;
-    default:
-      return PromotionOutcome::refused_stale_authority;
-  }
+// A reason outside the vocabulary would be saved and then refused by every
+// later start, so it is refused before it reaches the journal.
+bool is_known_reason(Reason reason) noexcept {
+  return static_cast<std::uint16_t>(reason) <= max_reason_value;
+}
+
+Status unknown_reason() {
+  return Status(Code::invalid, Reason::enum_invalid, "reason is not part of the vocabulary");
+}
+
+bool offers(const AlternateSet& set, PathId path) noexcept {
+  return std::any_of(set.candidates.begin(), set.candidates.end(),
+                     [path](const AlternateCandidate& candidate) {
+                       return candidate.path == path && !candidate.withdrawn;
+                     });
 }
 
 }  // namespace
@@ -65,6 +72,7 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options) {
       return loaded.status();
     }
     fabric->state_ = std::move(loaded).value();
+    fabric->recovery_ = fabric->store_->recovery();
 
     for (const AlternateSet& set : fabric->state_.sets) {
       fabric->sets_.emplace(set.id, set);
@@ -125,6 +133,12 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options) {
       if (record == nullptr) {
         continue;
       }
+      // The fence goes first: an attempt that is already terminal would not get
+      // its fence at the next start.
+      status = fabric->fence_attempt_locked(id, Reason::restart_fenced);
+      if (!status.ok()) {
+        return status;
+      }
       record->state = AttemptState::interrupted;
       record->terminal_reason = Reason::restart_fenced;
       record->terminal_sequence = fabric->state_.last_sequence;
@@ -132,11 +146,16 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options) {
       if (!status.ok()) {
         return status;
       }
-      status = fabric->record_fence_locked(id, PathId::absent(), Reason::restart_fenced);
-      if (!status.ok()) {
-        return status;
-      }
-      ++fabric->stats_.fences_recorded;
+    }
+    status = fabric->complete_lineage_locked();
+    if (!status.ok()) {
+      return status;
+    }
+    // The journal still holds attempts that were evicted before the restart.
+    while (fabric->attempts_.size() > fabric->attempt_bound_locked()) {
+      fabric->attempts_.erase(fabric->attempts_.begin());
+      ++fabric->state_.attempts_dropped;
+      ++fabric->stats_.attempts_dropped;
     }
     fabric->active_attempt_ = AttemptId::absent();
     fabric->grants_.clear();
@@ -155,6 +174,16 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options) {
 // ---- helpers (mutex held) --------------------------------------------------
 
 Status Fabric::append_locked(RecordType type, std::span<const std::byte> payload) {
+  // The journal is bounded. A record that no longer fits is preceded by a
+  // snapshot; otherwise a full journal would refuse every later change and every
+  // later start. Everything the journal holds is part of the state here.
+  const std::uint64_t needed = journal_header_bytes + payload.size() + journal_trailer_bytes;
+  if (options_.enable_compaction && store_->journal_bytes() + needed > limits::max_journal_bytes) {
+    Status compacted = write_snapshot_locked();
+    if (!compacted.ok()) {
+      return compacted;
+    }
+  }
   Status status = store_->append(type, payload);
   if (!status.ok()) {
     return status;
@@ -177,13 +206,27 @@ AttemptRecord* Fabric::find_attempt_locked(AttemptId id) {
   return it == attempts_.end() ? nullptr : &it->second;
 }
 
+std::size_t Fabric::attempt_bound_locked() const {
+  return state_.has_policy
+             ? std::min(options_.max_retained_attempts, state_.policy.max_retained_attempts)
+             : options_.max_retained_attempts;
+}
+
+void Fabric::release_transition_locked(AttemptId attempt) {
+  grants_.erase(attempt);
+  if (active_attempt_ == attempt) {
+    active_attempt_ = AttemptId::absent();
+    active_decision_ = DecisionId::absent();
+  }
+}
+
 Status Fabric::retain_attempt_locked(const AttemptRecord& record) {
   const auto existing = attempts_.find(record.id);
   if (existing != attempts_.end()) {
     existing->second = record;
     return ok_status();
   }
-  if (attempts_.size() >= options_.max_retained_attempts) {
+  while (attempts_.size() >= attempt_bound_locked()) {
     const auto evictable = std::find_if(attempts_.begin(), attempts_.end(),
                                         [](const auto& entry) {
                                           return is_terminal_state(entry.second.state);
@@ -214,21 +257,65 @@ Status Fabric::persist_attempt_locked(const AttemptRecord& record, bool is_begin
 }
 
 Status Fabric::persist_lineage_locked(const LineageEntry& entry) {
-  const std::vector<std::byte> payload = encode_lineage_record(entry);
-  if (payload.empty()) {
-    return Status(Code::invalid, Reason::invalid_payload, "cannot encode lineage record");
+  owed_lineage_.push_back(entry);
+  return save_owed_lineage_locked();
+}
+
+// An entry that cannot be saved stays owed and goes in front of the next one.
+Status Fabric::save_owed_lineage_locked() {
+  while (!owed_lineage_.empty()) {
+    const LineageEntry entry = owed_lineage_.front();
+    const std::vector<std::byte> payload = encode_lineage_record(entry);
+    if (payload.empty()) {
+      return Status(Code::invalid, Reason::invalid_payload, "cannot encode lineage record");
+    }
+    Status status = append_locked(RecordType::lineage_entry, payload);
+    if (!status.ok()) {
+      return status;
+    }
+    state_.decision_sequence = std::max(state_.decision_sequence, entry.decision.value());
+    if (state_.lineage.size() >= limits::max_lineage) {
+      state_.lineage.erase(state_.lineage.begin());
+      state_.lineage_truncated = true;
+    }
+    state_.lineage.push_back(entry);
+    owed_lineage_.erase(owed_lineage_.begin());
   }
-  Status status = append_locked(RecordType::lineage_entry, payload);
-  if (!status.ok()) {
-    return status;
+  return ok_status();
+}
+
+// A process that ends between the two records of a commit leaves a committed
+// attempt without its lineage entry. The attempt record says everything the
+// entry says except the decision, so the entry is completed at the next start.
+Status Fabric::complete_lineage_locked() {
+  for (const auto& [id, attempt] : attempts_) {
+    if (attempt.state != AttemptState::committed) {
+      continue;
+    }
+    const AttemptId wanted = id;
+    if (std::any_of(state_.lineage.begin(), state_.lineage.end(),
+                    [wanted](const LineageEntry& entry) { return entry.attempt == wanted; })) {
+      continue;
+    }
+    LineageEntry entry;
+    entry.attempt = id;
+    entry.epoch = attempt.epoch;
+    entry.boot = attempt.boot;
+    // A promotion is committed without a terminal reason, a reversion with one.
+    const bool promoted = attempt.terminal_reason == Reason::none;
+    entry.outcome = promoted ? PromotionOutcome::promoted : PromotionOutcome::reverted;
+    entry.incumbent = attempt.incumbent;
+    entry.selected = attempt.selected;
+    entry.set = attempt.set;
+    entry.basis = attempt.basis;
+    entry.reason = promoted ? Reason::selected : attempt.terminal_reason;
+    entry.sequence = state_.last_sequence;
+    Status status = persist_lineage_locked(entry);
+    if (!status.ok()) {
+      return status;
+    }
   }
-  state_.decision_sequence = std::max(state_.decision_sequence, entry.decision.value());
-  if (state_.lineage.size() >= limits::max_lineage) {
-    state_.lineage.erase(state_.lineage.begin());
-    state_.lineage_truncated = true;
-  }
-  state_.lineage.push_back(entry);
-  return status;
+  return ok_status();
 }
 
 Status Fabric::persist_fence_locked(const FenceRecord& fence) {
@@ -266,6 +353,20 @@ Status Fabric::record_fence_locked(AttemptId attempt, PathId path, Reason reason
   return persist_fence_locked(fence);
 }
 
+Status Fabric::fence_attempt_locked(AttemptId attempt, Reason reason) {
+  if (state_.fences.size() >= limits::max_fences) {
+    // The terminal record of the attempt revokes it durably. A full table must
+    // stop neither a revocation nor a restart, so the missing entry is counted.
+    ++state_.fence_overflow;
+    return ok_status();
+  }
+  Status status = record_fence_locked(attempt, PathId::absent(), reason);
+  if (status.ok()) {
+    ++stats_.fences_recorded;
+  }
+  return status;
+}
+
 std::vector<PathId> Fabric::fenced_path_ids_locked() const {
   std::vector<PathId> paths;
   paths.reserve(path_fences_.size());
@@ -278,41 +379,52 @@ std::vector<PathId> Fabric::fenced_path_ids_locked() const {
 
 Status Fabric::fence_attempts_locked(Reason reason, AttemptState state,
                                      const AuthorityVector& at) {
-  std::vector<AttemptId> targets;
-  for (const auto& [id, attempt] : attempts_) {
+  // A revocation holds in memory at once, also when saving it fails: on disk the
+  // attempt is still active then and ends as interrupted at the next start.
+  std::vector<AttemptRecord> targets;
+  for (auto& [id, attempt] : attempts_) {
     if (is_active_state(attempt.state)) {
-      targets.push_back(id);
+      attempt.state = state;
+      attempt.terminal_reason = reason;
+      attempt.terminal_sequence = state_.last_sequence;
+      release_transition_locked(id);
+      targets.push_back(attempt);
     }
   }
-  for (const AttemptId id : targets) {
-    AttemptRecord* record = find_attempt_locked(id);
-    if (record == nullptr) {
-      continue;
-    }
-    record->state = state;
-    record->terminal_reason = reason;
-    record->terminal_sequence = state_.last_sequence;
-    Status attempt_status = persist_attempt_locked(*record, false);
-    if (!attempt_status.ok()) {
-      return attempt_status;
-    }
-    Status fence_status = record_fence_locked(id, PathId::absent(), reason);
+  for (const AttemptRecord& target : targets) {
+    Status fence_status = fence_attempt_locked(target.id, reason);
     if (!fence_status.ok()) {
       return fence_status;
     }
-    ++stats_.fences_recorded;
-    (void)at;
-  }
-  if (!targets.empty()) {
-    active_attempt_ = AttemptId::absent();
-    for (const AttemptId id : targets) {
-      grants_.erase(id);
+    Status attempt_status = persist_attempt_locked(target, false);
+    if (!attempt_status.ok()) {
+      return attempt_status;
     }
+    (void)at;
   }
   return ok_status();
 }
 
+bool Fabric::is_current_locked(const PathEvidence& evidence) const {
+  return classify(evidence.observed_under, state_.authority).overall == AuthorityClass::current;
+}
+
+// The observation of the caller has to pass, and so has a newer one the fabric
+// already holds: an older good observation does not outvote it.
 Status Fabric::validate_target_locked(const PathEvidence& evidence, Reason& reason) const {
+  Status status = check_target_locked(evidence, reason);
+  if (!status.ok()) {
+    return status;
+  }
+  const auto stored = evidence_.find(evidence.path);
+  if (stored == evidence_.end() || stored->second.observation_seq < evidence.observation_seq ||
+      !is_current_locked(stored->second)) {
+    return status;
+  }
+  return check_target_locked(stored->second, reason);
+}
+
+Status Fabric::check_target_locked(const PathEvidence& evidence, Reason& reason) const {
   Status valid = evidence.validate();
   if (!valid.ok()) {
     reason = valid.reason;
@@ -371,7 +483,6 @@ Status Fabric::validate_target_locked(const PathEvidence& evidence, Reason& reas
 Result<PromotionDecision> Fabric::select_locked(PathId incumbent, IncumbentCondition condition,
                                                 AlternateSetId set_id, DecisionId decision_id,
                                                 AttemptId attempt, AuthorityKind kind) {
-  (void)condition;
   SelectionInput input;
   input.incumbent = incumbent;
   input.current = state_.authority;
@@ -388,6 +499,12 @@ Result<PromotionDecision> Fabric::select_locked(PathId incumbent, IncumbentCondi
   decision.authority_kind = kind;
   decision.set = set_id;
 
+  if (condition > IncumbentCondition::degraded) {
+    decision.outcome = PromotionOutcome::refused_invalid_input;
+    decision.reason = Reason::incumbent_not_failed;
+    decision.explanation.emplace_back(Reason::incumbent_not_failed, 0);
+    return decision;
+  }
   const auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {
     decision.outcome = PromotionOutcome::refused_invalid_input;
@@ -408,7 +525,24 @@ Result<PromotionDecision> Fabric::select_locked(PathId incumbent, IncumbentCondi
     return decision;
   }
 
-  input.set = &set_it->second;
+  // An accepted observation is an input of the gates: where it is newer than the
+  // one the set was declared with, or the only one under current generations, it
+  // is the one that counts.
+  AlternateSet observed;
+  const std::vector<AlternateCandidate>& members = set_it->second.candidates;
+  for (std::size_t index = 0; index < members.size(); ++index) {
+    const auto stored = evidence_.find(members[index].path);
+    if (stored == evidence_.end() || !is_current_locked(stored->second) ||
+        (stored->second.observation_seq <= members[index].evidence.observation_seq &&
+         is_current_locked(members[index].evidence))) {
+      continue;
+    }
+    if (observed.candidates.empty()) {
+      observed = set_it->second;
+    }
+    observed.candidates[index].evidence = stored->second;
+  }
+  input.set = observed.candidates.empty() ? &set_it->second : &observed;
   input.policy = &state_.policy;
   input.obligations = &state_.obligations;
   input.expected_set_generation = set_it->second.generation;
@@ -434,7 +568,19 @@ Status Fabric::compact_if_needed_locked() {
   if (store_->journal_bytes() < options_.compaction_journal_bytes) {
     return ok_status();
   }
-  return store_->write_snapshot(snapshot_state_locked()) ;
+  // The change is durable in the journal already. A snapshot that cannot be
+  // written now is tried again after the next change; it does not turn a
+  // completed change into a failure.
+  static_cast<void>(write_snapshot_locked());
+  return ok_status();
+}
+
+Status Fabric::write_snapshot_locked() {
+  Status status = store_->write_snapshot(snapshot_state_locked());
+  if (status.ok()) {
+    ++stats_.snapshots_written;
+  }
+  return status;
 }
 
 DurableState Fabric::snapshot_state_locked() const {
@@ -550,21 +696,10 @@ Status Fabric::apply_alternate_set(const AlternateSet& set) {
                       "alternate set generation is behind the installed set");
       }
       if (set.generation == existing->second.generation) {
-        if (set.completeness == existing->second.completeness &&
-            set.candidates.size() == existing->second.candidates.size()) {
-          bool identical = true;
-          for (std::size_t i = 0; i < set.candidates.size(); ++i) {
-            const AlternateCandidate& a = set.candidates[i];
-            const AlternateCandidate& b = existing->second.candidates[i];
-            if (a.path != b.path || a.upstream_rank != b.upstream_rank ||
-                a.withdrawn != b.withdrawn) {
-              identical = false;
-              break;
-            }
-          }
-          if (identical) {
-            return ok_status();
-          }
+        // Every field counts, the observations and generations too: a set that is
+        // thrown away must not be answered as accepted.
+        if (encode_set_record(set) == encode_set_record(existing->second)) {
+          return ok_status();
         }
         return Status(Code::conflict, Reason::generation_conflict,
                       "alternate set generation reused with different content");
@@ -591,6 +726,15 @@ Status Fabric::apply_alternate_set(const AlternateSet& set) {
     } else {
       *stored = set;
     }
+    // A path is promoted only while the supplied set offers it.
+    const AttemptRecord* active = find_attempt_locked(active_attempt_);
+    if (active != nullptr && is_active_state(active->state) && active->set == set.id &&
+        !offers(set, active->selected)) {
+      status = fence_attempts_locked(Reason::withdrawn, AttemptState::fenced, state_.authority);
+      if (!status.ok()) {
+        return status;
+      }
+    }
     return compact_if_needed_locked();
   } catch (const std::bad_alloc&) {
     return Status(Code::exhausted, Reason::allocation_denied, "out of memory");
@@ -612,6 +756,12 @@ Status Fabric::apply_evidence(const PathEvidence& evidence) {
         return Status(Code::stale, Reason::evidence_superseded,
                       "evidence observation sequence is not newer than the stored one");
       }
+      if (is_current_locked(existing->second) && !is_current_locked(evidence)) {
+        ++stats_.evidence_rejected;
+        return Status(Code::stale,
+                      authority_reason(classify(evidence.observed_under, state_.authority).overall),
+                      "evidence is not bound to current authority but the stored one is");
+      }
     } else if (evidence_.size() >= limits::max_evidence_entries) {
       ++stats_.evidence_rejected;
       return Status(Code::exhausted, Reason::table_full, "evidence table full");
@@ -630,7 +780,10 @@ Status Fabric::set_authority(const AuthorityVector& authority) {
     std::lock_guard<std::mutex> lock(mu_);
     if (authority.topology < state_.authority.topology ||
         authority.path_authority < state_.authority.path_authority) {
-      return Status(Code::stale, Reason::topology_generation_stale,
+      return Status(Code::stale,
+                    authority.topology < state_.authority.topology
+                        ? Reason::topology_generation_stale
+                        : Reason::path_authority_generation_stale,
                     "topology or path authority generation regressed");
     }
     if (authority.epoch.valid() && authority.epoch != state_.authority.epoch) {
@@ -645,10 +798,11 @@ Status Fabric::set_authority(const AuthorityVector& authority) {
         authority.path_authority == state_.authority.path_authority) {
       return ok_status();
     }
-    state_.authority.topology = authority.topology;
-    state_.authority.path_authority = authority.path_authority;
+    AuthorityVector next = state_.authority;
+    next.topology = authority.topology;
+    next.path_authority = authority.path_authority;
     const std::vector<std::byte> payload =
-        encode_epoch_record(state_.authority, state_.restart_count, state_.attempt_sequence,
+        encode_epoch_record(next, state_.restart_count, state_.attempt_sequence,
                             state_.fence_sequence, state_.decision_sequence);
     if (payload.empty()) {
       return Status(Code::invalid, Reason::invalid_payload, "cannot encode authority update");
@@ -657,6 +811,7 @@ Status Fabric::set_authority(const AuthorityVector& authority) {
     if (!status.ok()) {
       return status;
     }
+    state_.authority = next;
     status = fence_attempts_locked(Reason::authority_fenced, AttemptState::fenced,
                                    state_.authority);
     if (!status.ok()) {
@@ -674,6 +829,9 @@ Status Fabric::fence_path(PathId path, Reason reason) {
     if (!path.valid()) {
       return Status(Code::invalid, Reason::domain_invalid, "fence path identity absent");
     }
+    if (!is_known_reason(reason)) {
+      return unknown_reason();
+    }
     if (path_fences_.count(path) != 0) {
       return ok_status();
     }
@@ -686,17 +844,13 @@ Status Fabric::fence_path(PathId path, Reason reason) {
     // A fence revokes authority for any in-flight attempt that targets the path.
     for (auto& [id, attempt] : attempts_) {
       if (is_active_state(attempt.state) && attempt.selected == path) {
-        AttemptRecord* record = find_attempt_locked(id);
-        record->state = AttemptState::fenced;
-        record->terminal_reason = Reason::path_fenced;
-        record->terminal_sequence = state_.last_sequence;
-        status = persist_attempt_locked(*record, false);
+        attempt.state = AttemptState::fenced;
+        attempt.terminal_reason = Reason::path_fenced;
+        attempt.terminal_sequence = state_.last_sequence;
+        release_transition_locked(id);
+        status = persist_attempt_locked(attempt, false);
         if (!status.ok()) {
           return status;
-        }
-        grants_.erase(id);
-        if (active_attempt_ == id) {
-          active_attempt_ = AttemptId::absent();
         }
       }
     }
@@ -709,6 +863,9 @@ Status Fabric::fence_path(PathId path, Reason reason) {
 Status Fabric::fence_all(Reason reason) {
   try {
     std::lock_guard<std::mutex> lock(mu_);
+    if (!is_known_reason(reason)) {
+      return unknown_reason();
+    }
     return fence_attempts_locked(reason, AttemptState::fenced, state_.authority);
   } catch (const std::bad_alloc&) {
     return Status(Code::exhausted, Reason::allocation_denied, "out of memory");
@@ -717,28 +874,110 @@ Status Fabric::fence_all(Reason reason) {
 
 // ---- decisions -------------------------------------------------------------
 
+// Compares what the request states with what the fabric holds under the same lock
+// that covers the decision. A generation behind the current one is stale, one
+// ahead of it is a conflict; the conflict is named first.
+bool Fabric::request_is_current_locked(const PromotionRequest& request,
+                                       PromotionDecision& refusal) const {
+  bool stale = false;
+  bool conflict = false;
+  Reason reason = Reason::none;
+  const auto differs = [&](bool ahead, Reason stale_reason) {
+    if (ahead && !conflict) {
+      conflict = true;
+      reason = Reason::generation_conflict;
+    } else if (!ahead && !conflict && !stale) {
+      stale = true;
+      reason = stale_reason;
+    }
+  };
+  const auto compare = [&](Generation stated, Generation current, Reason stale_reason) {
+    if (stated.valid() && stated != current) {
+      differs(stated > current, stale_reason);
+    }
+  };
+  if (request.epoch.valid() && request.epoch != state_.authority.epoch) {
+    differs(request.epoch > state_.authority.epoch, Reason::epoch_stale);
+  }
+  if (request.boot.valid() && request.boot != state_.authority.boot) {
+    differs(false, Reason::boot_mismatch);
+  }
+  compare(request.topology_generation, state_.authority.topology,
+          Reason::topology_generation_stale);
+  compare(request.path_authority_generation, state_.authority.path_authority,
+          Reason::path_authority_generation_stale);
+  compare(request.policy_generation, state_.authority.policy, Reason::policy_generation_stale);
+  compare(request.obligations_generation, state_.authority.obligations,
+          Reason::obligations_generation_stale);
+  if (const auto set = sets_.find(request.set); set != sets_.end()) {
+    compare(request.set_generation, set->second.generation, Reason::set_generation_mismatch);
+  }
+  if (!stale && !conflict) {
+    return true;
+  }
+  refusal.id = DecisionId::from_value(state_.decision_sequence + 1);
+  refusal.outcome = conflict ? PromotionOutcome::refused_conflict
+                             : PromotionOutcome::refused_stale_authority;
+  refusal.authority_kind = AuthorityKind::recommendation;
+  refusal.incumbent = request.incumbent;
+  refusal.set = request.set;
+  refusal.basis = state_.authority;
+  refusal.provenance = options_.provenance;
+  refusal.reason = reason;
+  refusal.explanation.emplace_back(reason, 0);
+  return false;
+}
+
 Result<PromotionDecision> Fabric::evaluate(PathId incumbent, IncumbentCondition condition,
                                           AlternateSetId set) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (state_.decision_sequence == UINT64_MAX) {
-    return Status(Code::exhausted, Reason::table_full, "decision sequence exhausted");
+  PromotionRequest request;
+  request.incumbent = incumbent;
+  request.condition = condition;
+  request.set = set;
+  return evaluate(request);
+}
+
+Result<PromotionDecision> Fabric::evaluate(const PromotionRequest& request) {
+  try {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (state_.decision_sequence == UINT64_MAX) {
+      return Status(Code::exhausted, Reason::table_full, "decision sequence exhausted");
+    }
+    PromotionDecision outdated;
+    if (!request_is_current_locked(request, outdated)) {
+      ++state_.decision_sequence;
+      return outdated;
+    }
+    const DecisionId decision_id = DecisionId::from_value(state_.decision_sequence + 1);
+    auto result = select_locked(request.incumbent, request.condition, request.set, decision_id,
+                                AttemptId::absent(), AuthorityKind::recommendation);
+    if (!result.ok()) {
+      return result.status();
+    }
+    ++state_.decision_sequence;
+    PromotionDecision decision = std::move(result).value();
+    decision.authority_kind = AuthorityKind::recommendation;
+    return decision;
+  } catch (const std::bad_alloc&) {
+    return Status(Code::exhausted, Reason::allocation_denied, "out of memory");
   }
-  const DecisionId decision_id = DecisionId::from_value(state_.decision_sequence + 1);
-  auto result = select_locked(incumbent, condition, set, decision_id, AttemptId::absent(),
-                              AuthorityKind::recommendation);
-  if (!result.ok()) {
-    return result.status();
-  }
-  ++state_.decision_sequence;
-  PromotionDecision decision = std::move(result).value();
-  decision.authority_kind = AuthorityKind::recommendation;
-  return decision;
 }
 
 Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
                                                          IncumbentCondition condition,
                                                          AlternateSetId set) {
+  PromotionRequest request;
+  request.incumbent = incumbent;
+  request.condition = condition;
+  request.set = set;
+  return begin_promotion(request);
+}
+
+Result<PromotionAuthorization> Fabric::begin_promotion(const PromotionRequest& request) {
   try {
+    const PathId incumbent = request.incumbent;
+    const IncumbentCondition condition = request.condition;
+    const AlternateSetId set = request.set;
     std::lock_guard<std::mutex> lock(mu_);
     if (!incumbent.valid() || !set.valid()) {
       return Status(Code::invalid, Reason::domain_invalid, "promotion request identities absent");
@@ -771,6 +1010,12 @@ Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
     if (state_.attempt_sequence == UINT64_MAX || state_.decision_sequence == UINT64_MAX) {
       return Status(Code::exhausted, Reason::table_full, "attempt sequence exhausted");
     }
+    PromotionAuthorization outdated;
+    if (!request_is_current_locked(request, outdated.decision)) {
+      ++state_.decision_sequence;
+      ++stats_.promotions_refused;
+      return outdated;
+    }
 
     const AttemptId attempt_id = AttemptId::from_value(state_.attempt_sequence + 1);
     const DecisionId decision_id = DecisionId::from_value(state_.decision_sequence + 1);
@@ -782,6 +1027,10 @@ Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
     }
     PromotionDecision decision = std::move(selected).value();
     ++state_.decision_sequence;
+    if (decision.outcome != PromotionOutcome::authorized) {
+      // Only positive authority is a grant.
+      decision.authority_kind = AuthorityKind::recommendation;
+    }
 
     // A structural refusal is not a decision about a candidate surface, so it
     // allocates no attempt and writes no lineage.
@@ -791,6 +1040,7 @@ Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
       ++stats_.promotions_refused;
       PromotionAuthorization refusal;
       refusal.decision = std::move(decision);
+      refusal.decision.attempt = AttemptId::absent();
       return refusal;
     }
 
@@ -812,7 +1062,15 @@ Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
     if (!status.ok()) {
       return status;
     }
-    ++state_.attempt_sequence;
+    // A claim whose outcome cannot be saved grants nothing and must not stay
+    // active beside the next one. On disk it ends as interrupted at the next start.
+    const auto give_up = [this, attempt_id](const Status& failure) {
+      if (AttemptRecord* claim = find_attempt_locked(attempt_id); claim != nullptr) {
+        claim->state = AttemptState::abandoned;
+        claim->terminal_reason = failure.reason;
+      }
+      return failure;
+    };
 
     if (decision.outcome != PromotionOutcome::authorized || !decision.selected.valid()) {
       record.state = AttemptState::refused;
@@ -820,7 +1078,7 @@ Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
       record.terminal_sequence = state_.last_sequence;
       status = persist_attempt_locked(record, false);
       if (!status.ok()) {
-        return status;
+        return give_up(status);
       }
       LineageEntry entry;
       entry.decision = decision_id;
@@ -855,9 +1113,10 @@ Result<PromotionAuthorization> Fabric::begin_promotion(PathId incumbent,
     record.state = AttemptState::authorized;
     status = persist_attempt_locked(record, false);
     if (!status.ok()) {
-      return status;
+      return give_up(status);
     }
     active_attempt_ = attempt_id;
+    active_decision_ = decision_id;
     PromotionAuthorization authorization;
     authorization.decision = decision;
     authorization.grant.id = GrantId::from_value(attempt_id.value());
@@ -885,6 +1144,14 @@ Status Fabric::record_effect(AttemptId attempt_id, const EffectEvidence& effect)
       return Status(Code::not_found, Reason::attempt_not_found, "unknown attempt");
     }
     if (record->state == AttemptState::committed) {
+      if (std::any_of(owed_lineage_.begin(), owed_lineage_.end(),
+                      [attempt_id](const LineageEntry& entry) {
+                        return entry.attempt == attempt_id;
+                      })) {
+        // The first report saved the commit but not its lineage entry. The
+        // repeated report completes it instead of being told that all is done.
+        return save_owed_lineage_locked();
+      }
       return Status(Code::refused, Reason::attempt_already_committed,
                     "attempt is already committed");
     }
@@ -924,46 +1191,60 @@ Status Fabric::record_effect(AttemptId attempt_id, const EffectEvidence& effect)
       }
     }
 
-    record->state = AttemptState::committed;
-    record->terminal_reason = Reason::none;
-    record->terminal_sequence = state_.last_sequence;
-    Status status = persist_attempt_locked(*record, false);
+    // The commit is saved first; a failure leaves the attempt authorised, so that
+    // the same report can be made again.
+    AttemptRecord committed = *record;
+    committed.state = AttemptState::committed;
+    committed.terminal_reason = Reason::none;
+    committed.terminal_sequence = state_.last_sequence;
+    Status status = persist_attempt_locked(committed, false);
     if (!status.ok()) {
       return status;
     }
 
+    // The effect proves that the path carries traffic. What it does not say stays
+    // as last observed.
+    PathEvidence observed;
+    observed.eligibility = Eligibility::eligible;
+    observed.capacity = CapacityClass::sufficient;
+    observed.provenance = effect.provenance;
+    if (const auto stored = evidence_.find(effect.path);
+        stored != evidence_.end() && is_current_locked(stored->second)) {
+      observed = stored->second;
+    } else if (const auto set = sets_.find(committed.set); set != sets_.end()) {
+      for (const AlternateCandidate& member : set->second.candidates) {
+        if (member.path == effect.path) {
+          observed = member.evidence;
+        }
+      }
+    }
+    observed.id = effect.id;
+    observed.path = effect.path;
+    observed.freshness = Freshness::fresh;
+    observed.reachability = Reachability::reachable;
+    observed.observation_seq = effect.observation_seq;
+    observed.observed_under = effect.observed_under;
+    observed.provenance = weakest(observed.provenance, effect.provenance);
+    evidence_.insert_or_assign(effect.path, observed);
+
     LineageEntry entry;
-    entry.decision = DecisionId::from_value(state_.decision_sequence);
+    entry.decision = active_decision_;
     entry.attempt = attempt_id;
     entry.epoch = identity_.epoch;
     entry.boot = identity_.boot;
     entry.outcome = PromotionOutcome::promoted;
-    entry.incumbent = record->incumbent;
-    entry.selected = record->selected;
-    entry.set = record->set;
+    entry.incumbent = committed.incumbent;
+    entry.selected = committed.selected;
+    entry.set = committed.set;
     entry.basis = state_.authority;
     entry.reason = Reason::selected;
     entry.sequence = state_.last_sequence;
+    release_transition_locked(attempt_id);
+    ++stats_.promotions_committed;
     status = persist_lineage_locked(entry);
     if (!status.ok()) {
       return status;
     }
-    evidence_.insert_or_assign(effect.path,
-                               PathEvidence{.id = effect.id,
-                                            .path = effect.path,
-                                            .freshness = Freshness::fresh,
-                                            .eligibility = Eligibility::eligible,
-                                            .reachability = Reachability::reachable,
-                                            .capacity = CapacityClass::sufficient,
-                                            .capabilities = 0,
-                                            .health_ppm = 0,
-                                            .cost_units = 0,
-                                            .observation_seq = effect.observation_seq,
-                                            .observed_under = effect.observed_under,
-                                            .provenance = effect.provenance});
-    active_attempt_ = AttemptId::absent();
-    grants_.erase(attempt_id);
-    ++stats_.promotions_committed;
     return compact_if_needed_locked();
   } catch (const std::bad_alloc&) {
     return Status(Code::exhausted, Reason::allocation_denied, "out of memory");
@@ -973,6 +1254,9 @@ Status Fabric::record_effect(AttemptId attempt_id, const EffectEvidence& effect)
 Status Fabric::abandon_attempt(AttemptId attempt_id, Reason reason) {
   try {
     std::lock_guard<std::mutex> lock(mu_);
+    if (!is_known_reason(reason)) {
+      return unknown_reason();
+    }
     AttemptRecord* record = find_attempt_locked(attempt_id);
     if (record == nullptr) {
       return Status(Code::not_found, Reason::attempt_not_found, "unknown attempt");
@@ -980,32 +1264,30 @@ Status Fabric::abandon_attempt(AttemptId attempt_id, Reason reason) {
     if (is_terminal_state(record->state)) {
       return Status(Code::refused, Reason::attempt_terminal, "attempt is terminal");
     }
-    record->state = AttemptState::abandoned;
-    record->terminal_reason = reason;
-    record->terminal_sequence = state_.last_sequence;
-    Status status = persist_attempt_locked(*record, false);
+    AttemptRecord abandoned = *record;
+    abandoned.state = AttemptState::abandoned;
+    abandoned.terminal_reason = reason;
+    abandoned.terminal_sequence = state_.last_sequence;
+    Status status = persist_attempt_locked(abandoned, false);
     if (!status.ok()) {
       return status;
     }
     LineageEntry entry;
-    entry.decision = DecisionId::from_value(state_.decision_sequence);
+    entry.decision = active_decision_;
     entry.attempt = attempt_id;
     entry.epoch = identity_.epoch;
     entry.boot = identity_.boot;
     entry.outcome = PromotionOutcome::refused_superseded_attempt;
-    entry.incumbent = record->incumbent;
+    entry.incumbent = abandoned.incumbent;
     entry.selected = PathId::absent();
-    entry.set = record->set;
+    entry.set = abandoned.set;
     entry.basis = state_.authority;
     entry.reason = reason;
     entry.sequence = state_.last_sequence;
+    release_transition_locked(attempt_id);
     status = persist_lineage_locked(entry);
     if (!status.ok()) {
       return status;
-    }
-    grants_.erase(attempt_id);
-    if (active_attempt_ == attempt_id) {
-      active_attempt_ = AttemptId::absent();
     }
     return compact_if_needed_locked();
   } catch (const std::bad_alloc&) {
@@ -1046,35 +1328,33 @@ Status Fabric::rollback(AttemptId attempt_id, const PathEvidence& incumbent_evid
       return Status(Code::exhausted, Reason::revalidation_exhausted,
                     "revalidation budget exhausted");
     }
-    record->revalidations += 1;
-    record->state = AttemptState::rolled_back;
-    record->terminal_reason = target_reason;
-    record->terminal_sequence = state_.last_sequence;
-    Status status = persist_attempt_locked(*record, false);
+    AttemptRecord undone = *record;
+    undone.revalidations += 1;
+    undone.state = AttemptState::rolled_back;
+    undone.terminal_reason = target_reason;
+    undone.terminal_sequence = state_.last_sequence;
+    Status status = persist_attempt_locked(undone, false);
     if (!status.ok()) {
       return status;
     }
     LineageEntry entry;
-    entry.decision = DecisionId::from_value(state_.decision_sequence);
+    entry.decision = active_decision_;
     entry.attempt = attempt_id;
     entry.epoch = identity_.epoch;
     entry.boot = identity_.boot;
     entry.outcome = PromotionOutcome::rolled_back;
-    entry.incumbent = record->incumbent;
-    entry.selected = record->selected;
-    entry.set = record->set;
+    entry.incumbent = undone.incumbent;
+    entry.selected = undone.selected;
+    entry.set = undone.set;
     entry.basis = state_.authority;
     entry.reason = target_reason;
     entry.sequence = state_.last_sequence;
+    release_transition_locked(attempt_id);
+    ++stats_.rollbacks;
     status = persist_lineage_locked(entry);
     if (!status.ok()) {
       return status;
     }
-    grants_.erase(attempt_id);
-    if (active_attempt_ == attempt_id) {
-      active_attempt_ = AttemptId::absent();
-    }
-    ++stats_.rollbacks;
     return compact_if_needed_locked();
   } catch (const std::bad_alloc&) {
     return Status(Code::exhausted, Reason::allocation_denied, "out of memory");
@@ -1094,6 +1374,19 @@ Result<PromotionDecision> Fabric::revert(AttemptId committed_attempt,
     if (committed->state != AttemptState::committed) {
       return Status(Code::refused, Reason::rollback_not_committed,
                     "reversion applies to a committed promotion");
+    }
+    if (target.path != committed->incumbent) {
+      return Status(Code::refused, Reason::rollback_no_prior_incumbent,
+                    "this promotion did not displace the target path");
+    }
+    for (auto later = std::next(it); later != attempts_.end(); ++later) {
+      if (later->second.state == AttemptState::committed && later->second.set == committed->set &&
+          later->second.incumbent == committed->selected) {
+        // The promoted path was itself displaced since, by a reversion or by a
+        // newer promotion: there is nothing left to give back.
+        return Status(Code::superseded, Reason::attempt_superseded,
+                      "a newer transition displaced the promoted path");
+      }
     }
     Reason target_reason = Reason::none;
     Status target_status = validate_target_locked(target, target_reason);
@@ -1121,11 +1414,15 @@ Result<PromotionDecision> Fabric::revert(AttemptId committed_attempt,
     decision.outcome = PromotionOutcome::reverted;
     decision.authority_kind = AuthorityKind::grant;
     decision.incumbent = committed->selected;
+    decision.set = committed->set;
+    decision.set_generation = committed->set_generation;
+    decision.policy_generation = state_.authority.policy;
+    decision.obligations_generation = state_.authority.obligations;
     decision.selected = target.path;
     decision.basis = state_.authority;
     decision.attempt = attempt_id;
     decision.reason = target_reason;
-    decision.provenance = options_.provenance;
+    decision.provenance = weakest(options_.provenance, target.provenance);
     decision.explanation.emplace_back(target_reason, static_cast<std::int64_t>(target.path.value()));
 
     AttemptRecord record;
@@ -1147,7 +1444,6 @@ Result<PromotionDecision> Fabric::revert(AttemptId committed_attempt,
     if (!status.ok()) {
       return status;
     }
-    ++state_.attempt_sequence;
     ++state_.decision_sequence;
 
     LineageEntry entry;
@@ -1162,11 +1458,11 @@ Result<PromotionDecision> Fabric::revert(AttemptId committed_attempt,
     entry.basis = state_.authority;
     entry.reason = target_reason;
     entry.sequence = state_.last_sequence;
+    ++stats_.reversions;
     status = persist_lineage_locked(entry);
     if (!status.ok()) {
       return status;
     }
-    ++stats_.reversions;
     status = compact_if_needed_locked();
     if (!status.ok()) {
       return status;
@@ -1194,7 +1490,7 @@ FabricStats Fabric::stats() const {
   return stats_;
 }
 
-const RecoveryReport& Fabric::recovery() const noexcept { return store_->recovery(); }
+const RecoveryReport& Fabric::recovery() const noexcept { return recovery_; }
 
 bool Fabric::policy_installed() const {
   std::lock_guard<std::mutex> lock(mu_);

@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 #include "platform.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -103,7 +104,8 @@ bool sync_directory(const std::filesystem::path& directory) noexcept {
   if (fd < 0) {
     return false;
   }
-  const bool ok = ::fsync(fd) == 0;
+  // A file system that has no directory sync has nothing to push out here.
+  const bool ok = ::fsync(fd) == 0 || errno == EINVAL || errno == ENOTSUP;
   ::close(fd);
   return ok;
 #endif
@@ -182,8 +184,16 @@ bool file_size(const std::filesystem::path& path, std::uint64_t& size) noexcept 
 }
 
 bool file_exists(const std::filesystem::path& path) noexcept {
+#ifdef _WIN32
+  if (::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return true;
+  }
+  const DWORD error = ::GetLastError();
+  return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+#else
   std::error_code ec;
-  return std::filesystem::exists(path, ec) && !ec;
+  return std::filesystem::status(path, ec).type() != std::filesystem::file_type::not_found;
+#endif
 }
 
 bool remove_file(const std::filesystem::path& path) noexcept {

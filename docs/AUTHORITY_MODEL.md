@@ -81,6 +81,7 @@ fences the attempt, and the grant is revoked.
 | obligation generation advance | same |
 | topology or path authority advance | same |
 | `fence_path` for the selected path | that attempt fenced with `path_fenced` |
+| a newer alternate set without the selected path, or with it withdrawn | that attempt fenced with `withdrawn` |
 | `fence_all` | every in-flight attempt fenced |
 | restart | every pre-restart active attempt becomes `INTERRUPTED` with a `restart_fenced` fence record |
 

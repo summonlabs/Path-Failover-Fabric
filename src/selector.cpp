@@ -101,6 +101,10 @@ GateOutcome apply_gates(const AlternateCandidate& candidate, const RankedEntry& 
   // Authority is checked before any quality gate: a candidate the current
   // generations do not cover cannot be promoted no matter how good it looks.
   ++stats.gate_evaluations;
+  if (entry.comparison.overall == AuthorityClass::conflict) {
+    out.reason = Reason::authority_conflict;
+    return out;
+  }
   if (entry.comparison.overall == AuthorityClass::stale) {
     out.reason = Reason::authority_stale;
     return out;
@@ -217,6 +221,11 @@ PromotionDecision refuse(PromotionDecision decision, PromotionOutcome outcome, R
   decision.outcome = outcome;
   decision.reason = reason;
   decision.selected = PathId::absent();
+  // The refusal itself is always the last step, also when the excluded members
+  // alone already fill the bounded explanation.
+  if (decision.explanation.size() >= limits::max_explanation_steps) {
+    decision.explanation.pop_back();
+  }
   explain(decision, reason, detail);
   return decision;
 }
@@ -273,6 +282,11 @@ Result<PromotionDecision> Selector::evaluate(const SelectionInput& input) {
   const Status set_status = set.validate();
   if (!set_status.ok()) {
     return refuse(decision, PromotionOutcome::refused_invalid_input, set_status.reason, 0);
+  }
+  // The label is the weakest provenance in the basis: one synthetic observation
+  // is enough to keep the decision from passing as a physical one.
+  for (const AlternateCandidate& candidate : set.candidates) {
+    decision.provenance = weakest(decision.provenance, candidate.evidence.provenance);
   }
   if (!input.incumbent.valid()) {
     return refuse(decision, PromotionOutcome::refused_invalid_input, Reason::domain_invalid, 0);
@@ -333,6 +347,13 @@ Result<PromotionDecision> Selector::evaluate(const SelectionInput& input) {
       entry.score_ok = false;
     }
     entry.comparison = classify(candidate.authority, input.current);
+    // An observation is only meaningful under the generations it was recorded
+    // under, so a member is never better covered than its own evidence.
+    const AuthorityComparison observed =
+        classify(candidate.evidence.observed_under, input.current);
+    if (severity(observed.overall) > severity(entry.comparison.overall)) {
+      entry.comparison = observed;
+    }
     entries.push_back(entry);
   }
 
@@ -364,12 +385,12 @@ Result<PromotionDecision> Selector::evaluate(const SelectionInput& input) {
   for (std::size_t i = 0; i < limit; ++i) {
     RankedEntry& entry = entries[i];
     const AlternateCandidate& candidate = set.candidates[entry.candidate_index];
-    if (entry.comparison.overall == AuthorityClass::conflict) {
-      fatal_conflict = true;
-    }
     const GateOutcome outcome =
         apply_gates(candidate, entry, policy, obligations, input.fenced_paths, input.incumbent,
                     decision.stats);
+    if (outcome.reason == Reason::authority_conflict) {
+      fatal_conflict = true;
+    }
     entry.assessment.verdict = outcome.verdict;
     entry.assessment.reason = outcome.reason;
     entry.assessment.authority = entry.comparison.overall;

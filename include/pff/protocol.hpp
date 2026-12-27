@@ -73,7 +73,8 @@ struct Frame {
                                                   std::uint32_t flags,
                                                   std::span<const std::byte> payload);
 
-// Streaming decoder. feed() never buffers more than one maximum frame; pop()
+// Streaming decoder. feed() holds one maximum frame and what arrived together
+// with its end; it never buffers further input behind a full frame. pop()
 // returns exactly one frame at a time. Any failure is sticky for the life of the
 // object, so a session that desynchronises can never resynchronise on garbage.
 class FrameDecoder {

@@ -5,9 +5,14 @@
 // hard killed at a requested boundary). The worker never simulates a crash: the
 // crash stages terminate the process with _Exit so no destructor, flush or
 // buffer is given a chance to run.
+//
+// Exit codes: 0 scenario done, 2 wrong command line, 3 state directory not
+// opened, 4 inputs not accepted, 5 effect not accepted, 6 promotion failed, 7
+// promotion refused, 8 output could not be written, 9 requested crash.
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs.
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -172,27 +177,73 @@ void print_summary(Fabric& fabric) {
 
 }  // namespace
 
-int run_main(int argc, char** argv) {
+int run_command(int argc, char** argv) {
   using namespace pff;
   using namespace pff::tools;
 
+  // Everything is checked before the state directory is opened: opening starts a
+  // new incarnation and fences whatever was in flight.
   const auto cmd = command(argc, argv);
-  const auto directory = arg_value(argc, argv, "--dir");
-  if (!cmd.has_value() || !directory.has_value()) {
+  Accepted accepted;
+  accepted.words = 1;
+  accepted.required = {"--dir"};
+  accepted.optional = {"--provenance"};
+  std::string problem;
+  if (!cmd.has_value()) {
+    problem = "a command is required";
+  } else if (*cmd == "prepare" || *cmd == "promote") {
+    accepted.required.emplace_back("--set");
+    accepted.optional.insert(accepted.optional.end(), {"--paths", "--incumbent"});
+    if (*cmd == "promote") {
+      accepted.optional.emplace_back("--crash");
+    }
+  } else if (*cmd == "verify") {
+    accepted.optional.insert(accepted.optional.end(), {"--probe-set", "--probe-incumbent"});
+  } else if (*cmd == "late-effect") {
+    accepted.required.insert(accepted.required.end(), {"--attempt", "--path"});
+  } else if (*cmd != "hold" && *cmd != "try-open") {
+    problem = "unknown command " + *cmd;
+  }
+  if (problem.empty()) {
+    problem = check_arguments(argc, argv, accepted);
+  }
+  const AlternateSetId set_id =
+      AlternateSetId::from_value(arg_u64(argc, argv, "--set", 1, 1, UINT64_MAX, problem));
+  const auto paths = static_cast<std::size_t>(
+      arg_u64(argc, argv, "--paths", 4, 1, limits::max_candidates_per_set, problem));
+  const PathId incumbent =
+      PathId::from_value(arg_u64(argc, argv, "--incumbent", 1, 1, UINT64_MAX, problem));
+  const std::uint64_t probe_set = arg_u64(argc, argv, "--probe-set", 0, 1, UINT64_MAX, problem);
+  const std::uint64_t probe_incumbent =
+      arg_u64(argc, argv, "--probe-incumbent", 1, 1, UINT64_MAX, problem);
+  const std::uint64_t late_attempt = arg_u64(argc, argv, "--attempt", 1, 1, UINT64_MAX, problem);
+  const std::uint64_t late_path = arg_u64(argc, argv, "--path", 1000, 1, UINT64_MAX, problem);
+  const std::string provenance = arg_or(argc, argv, "--provenance", "synthetic");
+  if (problem.empty() && provenance != "real" && provenance != "synthetic") {
+    problem = "option --provenance needs real or synthetic, not \"" + provenance + "\"";
+  }
+  const std::string crash_stage = arg_or(argc, argv, "--crash", "none");
+  if (problem.empty() && crash_stage != "none" && crash_stage != "after-grant" &&
+      crash_stage != "after-effect" && crash_stage != "before-ack") {
+    problem = "unknown crash stage \"" + crash_stage + "\"";
+  }
+  if (!problem.empty()) {
     std::fprintf(stderr,
+                 "pff_host: %s\n"
                  "usage: pff_host --dir D <command> [args]\n"
                  "  prepare --set S [--paths N] [--incumbent I]\n"
-                 "  promote --set S [--paths N] [--incumbent I] [--crash stage]\n"
+                 "  promote --set S [--paths N] [--incumbent I]\n"
+                 "          [--crash after-grant|after-effect|before-ack]\n"
                  "  verify [--probe-set S] [--probe-incumbent I]\n"
                  "  late-effect --attempt A --path P\n"
                  "  hold\n"
-                 "  try-open\n");
+                 "  try-open\n",
+                 problem.c_str());
     return 2;
   }
 
   FabricOptions options;
-  options.directory = *directory;
-  const std::string provenance = arg_or(argc, argv, "--provenance", "synthetic");
+  options.directory = to_path(*arg_value(argc, argv, "--dir"));
   options.provenance = provenance == "real" ? Provenance::real : Provenance::synthetic;
 
   auto fabric = Fabric::open(options);
@@ -213,15 +264,14 @@ int run_main(int argc, char** argv) {
   }
 
   Fabric& runtime = *fabric.value();
-  const AlternateSetId set_id = AlternateSetId::from_value(arg_u64(argc, argv, "--set", 1));
-  const auto paths = static_cast<std::size_t>(arg_u64(argc, argv, "--paths", 4));
-  const PathId incumbent = PathId::from_value(arg_u64(argc, argv, "--incumbent", 1));
 
   if (*cmd == "hold") {
     std::printf("HELD epoch=%llu boot=%s\n",
                 static_cast<unsigned long long>(runtime.identity().epoch.value()),
                 id_hex(runtime.identity().boot).c_str());
-    std::fflush(stdout);
+    if (!output_written()) {
+      return 0;  // the caller reports the failed output
+    }
     std::this_thread::sleep_for(std::chrono::hours(1));
     return 0;
   }
@@ -242,14 +292,15 @@ int run_main(int argc, char** argv) {
 
   if (*cmd == "verify") {
     print_summary(runtime);
-    const std::uint64_t probe_set = arg_u64(argc, argv, "--probe-set", 0);
     if (probe_set != 0) {
       auto probe = runtime.begin_promotion(
-          PathId::from_value(arg_u64(argc, argv, "--probe-incumbent", 1)),
+          PathId::from_value(probe_incumbent),
           IncumbentCondition::failed, AlternateSetId::from_value(probe_set));
       if (!probe.ok()) {
         std::printf("PROBE error %s %s\n", to_string(probe.status().code),
                     to_string(probe.status().reason));
+        std::fflush(stdout);
+        return 6;
       } else if (probe.value().authorized()) {
         std::printf("PROBE AUTHORIZED selected=%s attempt=%llu\n",
                     id_hex(probe.value().grant.path).c_str(),
@@ -265,7 +316,7 @@ int run_main(int argc, char** argv) {
   }
 
   if (*cmd == "late-effect") {
-    const PathId path = PathId::from_value(arg_u64(argc, argv, "--path", 1000));
+    const PathId path = PathId::from_value(late_path);
     EffectEvidence effect;
     effect.id = EvidenceId::from_value(path.value() + 500000);
     effect.path = path;
@@ -273,8 +324,7 @@ int run_main(int argc, char** argv) {
     effect.effect_verified = true;
     effect.observed_under = runtime.authority();
     effect.provenance = Provenance::synthetic;
-    const Status status = runtime.record_effect(AttemptId::from_value(arg_u64(argc, argv, "--attempt", 1)),
-                                                effect);
+    const Status status = runtime.record_effect(AttemptId::from_value(late_attempt), effect);
     std::printf("LATE-EFFECT %s %s\n", to_string(status.code), to_string(status.reason));
     std::fflush(stdout);
     return 0;
@@ -286,7 +336,6 @@ int run_main(int argc, char** argv) {
       std::fprintf(stderr, "prepare: %s\n", prepared.status().describe().c_str());
       return 4;
     }
-    const std::string crash_stage = arg_or(argc, argv, "--crash", "none");
     auto authorization =
         runtime.begin_promotion(incumbent, IncumbentCondition::failed, set_id);
     if (!authorization.ok()) {
@@ -300,7 +349,7 @@ int run_main(int argc, char** argv) {
                   to_string(authorization.value().decision.outcome),
                   to_string(authorization.value().decision.reason));
       std::fflush(stdout);
-      return 0;
+      return 7;
     }
     const AttemptId attempt = authorization.value().grant.attempt;
     const PathId selected = authorization.value().grant.path;
@@ -336,9 +385,19 @@ int run_main(int argc, char** argv) {
   std::fprintf(stderr, "pff_host: unknown command %s\n", cmd->c_str());
   return 2;
 }
+
+int run_main(int argc, char** argv) {
+  const int code = run_command(argc, argv);
+  if ((code == 0 || code == 7) && !pff::tools::output_written()) {
+    std::fprintf(stderr, "pff_host: cannot write to standard output\n");
+    return 8;
+  }
+  return code;
+}
 int main(int argc, char** argv) {
   try {
-    return run_main(argc, argv);
+    pff::tools::Arguments arguments(argc, argv);
+    return run_main(arguments.count(), arguments.values());
   } catch (const std::exception& error) {
     std::fprintf(stderr, "pff_host: fatal: %s\n", error.what());
     return 70;

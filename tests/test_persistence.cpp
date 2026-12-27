@@ -44,11 +44,6 @@ std::vector<std::byte> policy_payload(std::uint64_t generation) {
   return encode_policy_record(pfftest::make_policy(generation));
 }
 
-std::vector<std::byte> epoch_payload(const AuthorityVector& authority,
-                                     std::uint64_t restart_count) {
-  return encode_epoch_record(authority, restart_count, 0, 0, 0);
-}
-
 AlternateSet make_set(std::uint64_t id, std::uint64_t generation, std::size_t count) {
   AlternateSet set;
   set.id = AlternateSetId::from_value(id);

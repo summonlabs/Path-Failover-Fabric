@@ -1,6 +1,7 @@
 // Protocol suite: bounded framed codec, adversarial frames, message payloads.
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs.
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -319,8 +320,8 @@ PFF_TEST(protocol, request_bodies_reject_truncation_and_trailing_bytes) {
     const auto decoded = decode_effect_body(reader);
     PFF_CHECK(!decoded.ok());
   }
-  std::vector<std::byte> extended = effect;
-  extended.push_back(std::byte{0x00});
+  std::vector<std::byte> extended(effect.size() + 1, std::byte{0x00});
+  std::copy(effect.begin(), effect.end(), extended.begin());
   ByteReader reader(std::span<const std::byte>(extended.data(), extended.size()));
   PFF_CHECK(decode_effect_body(reader).ok());
   PFF_CHECK(!reader.require_end().ok());
